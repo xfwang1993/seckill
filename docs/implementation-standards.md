@@ -44,3 +44,21 @@
 - 标签值必须来自有限集合。用户 ID、请求 ID、活动 ID、SKU、异常文本和原始 URL 放在合适的日志或追踪上下文中，避免成为时序标签。需要查看百分位时为关键 Timer 配置有限的直方图桶。
 - 看板分别观察请求量、业务拒绝、系统错误、抢购终态和 P95/P99 延迟。请求受理率按用例请求统计，最终成功率按终态统计。阈值结合流量基线和服务目标设定。
 - 监控计数用于趋势与告警。需要精确统计成交、库存或按活动维度分析时，以持久业务记录或分析事件为准。采集和上报故障应与业务请求隔离。
+
+## 5. Java 代码风格与命名
+
+- Java 源文件使用 UTF-8、4 个空格缩进和显式导入。新代码遵循项目统一格式，格式检查纳入 CI。
+- 类、接口和枚举使用 `UpperCamelCase`，方法和变量使用 `lowerCamelCase`，常量使用 `UPPER_SNAKE_CASE`。类型名体现职责，方法名用动词。数值表示时间或容量时，优先使用 `Duration`、`DataSize` 等类型，或在名称中标明单位，例如 `timeoutMillis`。
+- 公共接口和跨模块契约使用 Javadoc 说明输入、返回值及失败语义。注释优先解释约束和设计原因。
+
+## 6. 模块边界与 Maven 依赖
+
+- 直接模块依赖遵循 `api → application → domain` 和 `infrastructure → application`。`bootstrap` 依赖 `api` 和 `infrastructure`，负责装配与启动。新增依赖时检查方向和循环依赖，并将模块边界检查纳入 CI。
+- `domain` 保持纯 Java，领域规则和聚合专属仓储契约可在此定义。`application` 声明用例所需的出站接口，`infrastructure` 实现并负责第三方类型和内部类型之间的转换。
+- 模块在自身 POM 中声明直接使用的依赖，并按实际用途设置作用域。依赖版本优先沿用 Spring Boot BOM。覆盖 BOM 版本时，在 POM 中写明原因并检查兼容性。
+
+## 7. 测试与 CI 门禁
+
+- `domain` 用 JUnit 验证领域行为。`application` 使用端口替身验证用例输出和关键交互。`infrastructure` 在需要验证数据库、缓存或消息系统行为时使用 Testcontainers。
+- 测试应独立可重复，覆盖成功路径、边界输入和失败路径。修复缺陷时补充可复现问题的回归测试。
+- PR 的最低门禁是在仓库根目录用 JDK 21 执行 `mvn clean verify`。涉及 `integrations` profile 或其中依赖的变更，还应执行 `mvn -Pintegrations clean verify`。CI 检查通过后再合并。
