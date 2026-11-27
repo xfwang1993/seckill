@@ -18,14 +18,23 @@ java -jar bootstrap/target/seckill-bootstrap-0.0.1-SNAPSHOT.jar
 
 | 模块 | 职责 |
 | --- | --- |
-| `campaign` | 秒杀活动、活动商品和限购规则 |
-| `purchase` | 抢购请求、配额预占、幂等和结果 |
-| `bootstrap` | Spring Boot 入口、应用组装、运行时依赖和打包 |
+| `api` | HTTP 入站适配、请求校验、请求和响应转换 |
+| `application` | 用例编排、用例输入和输出、用例所需的出站接口 |
+| `domain` | 聚合、值对象和业务规则，使用普通 Java |
+| `infrastructure` | 实现出站接口，接入数据库、缓存和消息系统 |
+| `bootstrap` | Spring Boot 入口、依赖注入与可执行 JAR 打包 |
 
-`bootstrap` 依赖两个业务模块，两个业务模块目前相互独立。各模块内部随业务实现按需划分领域、应用与适配代码。
+直接 Maven 依赖方向如下。
+
+```text
+bootstrap ──→ api ──────────────→ application ──→ domain
+          └─→ infrastructure ──→ application
+```
+
+例如，抢购用例在 `application` 中声明配额预占接口，`infrastructure` 提供实现，`bootstrap` 注入实现。聚合专属的仓储接口可放在 `domain`。活动和抢购在各层内部按业务分包。
 
 ## 中间件依赖
 
-默认构建可以在没有外部服务的环境中启动。使用 `mvn -Pintegrations clean verify` 验证包含中间件依赖的构建。`bootstrap` 的该 Maven profile 引入 MySQL、Druid、MyBatis-Plus、Flyway、Redis、Redisson、gRPC、Protobuf、Nacos、Resilience4j、RocketMQ 和 ShedLock。使用这些依赖运行服务时，需要按实际环境配置数据源和对应的客户端连接。
+默认构建可以在没有外部服务的环境中启动。使用 `mvn -Pintegrations clean verify` 验证包含中间件依赖的构建。`infrastructure` 的该 Maven profile 引入 MySQL、Druid、MyBatis-Plus、Flyway、Redis、Redisson、gRPC、Protobuf、Nacos、Resilience4j、RocketMQ 和 ShedLock。使用这些依赖运行服务时，需要按实际环境配置数据源和对应的客户端连接。
 
 Spring Boot BOM 管理 Spring Framework、Spring MVC、Spring Scheduler、Spring Data Redis、Jakarta Validation 及清单中版本一致的依赖。各中间件客户端的接入和配置随具体用例落地。

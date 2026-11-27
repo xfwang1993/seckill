@@ -22,8 +22,10 @@
     </properties>
 
     <modules>
-        <module>campaign</module>
-        <module>purchase</module>
+        <module>domain</module>
+        <module>application</module>
+        <module>api</module>
+        <module>infrastructure</module>
         <module>bootstrap</module>
     </modules>
 </project>
