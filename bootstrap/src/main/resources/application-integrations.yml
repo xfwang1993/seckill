@@ -1,0 +1,98 @@
+spring:
+  datasource:
+    type: com.alibaba.druid.pool.DruidDataSource
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: ${SECKILL_MYSQL_URL:jdbc:mysql://127.0.0.1:3306/seckill?useUnicode=true&characterEncoding=utf8&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&rewriteBatchedStatements=true&useSSL=false&allowPublicKeyRetrieval=true}
+    username: ${SECKILL_MYSQL_USERNAME:seckill}
+    password: ${SECKILL_MYSQL_PASSWORD:seckill}
+    druid:
+      initial-size: 16
+      min-idle: 16
+      max-active: 48
+      max-wait: 1000
+      connection-init-sqls:
+        - "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+      socket-timeout: 3000
+      validation-query: "SELECT 1"
+      test-while-idle: true
+  flyway:
+    enabled: true
+    # Flyway probes optional performance_schema metadata; Druid discards pooled connections after a denied probe.
+    url: ${spring.datasource.url}
+    user: ${SECKILL_MIGRATION_USER:${spring.datasource.username}}
+    password: ${SECKILL_MIGRATION_PASSWORD:${spring.datasource.password}}
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  data:
+    redis:
+      timeout: 80ms
+      lettuce:
+        cluster:
+          refresh:
+            adaptive: true
+            period: 30s
+      host: ${SECKILL_REDIS_HOST:127.0.0.1}
+      port: ${SECKILL_REDIS_PORT:6379}
+      password: ${SECKILL_REDIS_PASSWORD:}
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+
+seckill:
+  mode: integrations
+  node-id: ${SECKILL_NODE_ID}
+  ticket:
+    hmac-secret: ${SECKILL_TICKET_HMAC_SECRET}
+  payment-callback:
+    hmac-secret: ${SECKILL_PAYMENT_CALLBACK_SECRET}
+  ops:
+    auth-token: ${SECKILL_OPS_TOKEN}
+  scheduler:
+    enabled: true
+    shedlock-provider: ${SECKILL_SHEDLOCK_PROVIDER:redis}
+  rocketmq:
+    endpoints: ${SECKILL_ROCKETMQ_ENDPOINTS:127.0.0.1:8081}
+    send-timeout-millis: 300
+    max-attempts: 2
+    order-create-topic: seckill-order-create
+    channel-deduct-topic: seckill-channel-deduct
+    payment-create-topic: seckill-payment-create
+    redis-sync-topic: seckill-redis-sync
+    audit-event-topic: seckill-audit-event
+  grpc:
+    auth:
+      target: ${SECKILL_AUTH_GRPC_TARGET:127.0.0.1:9091}
+      channels: 4
+      deadline-millis: 50
+      bulkhead-max-concurrent: 500
+    inventory:
+      target: ${SECKILL_INVENTORY_GRPC_TARGET:127.0.0.1:9092}
+      channels: 2
+      sku-query-deadline-millis: 150
+      deduct-deadline-millis: 1000
+      ledger-deadline-millis: 3000
+      bulkhead-max-concurrent: 200
+    payment:
+      target: ${SECKILL_PAYMENT_GRPC_TARGET:127.0.0.1:9093}
+      channels: 2
+      create-deadline-millis: 800
+      query-deadline-millis: 1000
+      refund-deadline-millis: 1500
+      reconcile-deadline-millis: 3000
+      bulkhead-max-concurrent: 200
+  nacos:
+    server-addr: ${SECKILL_NACOS_ADDR:127.0.0.1:8848}
+    namespace: ${SECKILL_NACOS_NAMESPACE:public}
+    data-id: seckill-dynamic.yaml
+    group: DEFAULT_GROUP
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!single-redis"
+  data:
+    redis:
+      cluster:
+        nodes: ${SECKILL_REDIS_CLUSTER_NODES:127.0.0.1:6379}

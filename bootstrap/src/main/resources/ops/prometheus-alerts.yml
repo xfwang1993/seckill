@@ -1,0 +1,51 @@
+groups:
+  - name: seckill
+    interval: 15s
+    rules:
+      # Micrometer creates an event series at its first increment. The first scrape can already be 1.
+      - record: seckill:reconciliation_diff:events_1m
+        expr: |
+          (increase(seckill_reconciliation_diff_total[1m]) > 0)
+          or ((seckill_reconciliation_diff_total > 0) unless seckill_reconciliation_diff_total offset 1m)
+      - alert: SeckillInventoryInvariantViolation
+        expr: |
+          sum by (job, type) (
+            (increase(seckill_invariant_violation_total[1m]) > 0)
+            or ((seckill_invariant_violation_total > 0) unless seckill_invariant_violation_total offset 1m)
+          ) > 0
+        labels:
+          severity: P0
+        annotations:
+          summary: '库存不变式违反 {{ $labels.type }}'
+      - alert: SeckillReconciliationDifference
+        expr: sum by (job, domain, diff_type, severity) (seckill:reconciliation_diff:events_1m{severity=~"P0|P1",diff_type!~"P5_REFUND_STUCK_OR_FAILED|I1_MISSING_EXTERNAL_DEDUCT"}) > 0
+        annotations:
+          summary: '对账差异 {{ $labels.domain }} / {{ $labels.diff_type }}'
+      - alert: SeckillSustainedOrderFailure
+        expr: sum by (job, diff_type) (seckill:reconciliation_diff:events_1m{diff_type=~"P5_REFUND_STUCK_OR_FAILED|I1_MISSING_EXTERNAL_DEDUCT",severity="P1"}) > 0
+        labels:
+          severity: P1
+        annotations:
+          summary: '检测到扣减持续失败、退款持续失败或退款已失败'
+      - alert: SeckillCallbackRejected
+        expr: |
+          sum by (job, reason) (
+            (increase(seckill_security_callback_rejected_total[1m]) > 0)
+            or ((seckill_security_callback_rejected_total > 0) unless seckill_security_callback_rejected_total offset 1m)
+          ) > 0
+        labels:
+          severity: P1
+        annotations:
+          summary: '支付回调被拒绝 {{ $labels.reason }}'
+      - alert: SeckillHttpServerErrors
+        expr: sum by (job) (rate(http_server_requests_seconds_count{status=~"5..",uri!~"/actuator.*"}[1m])) / sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m])) > 0.0001
+        labels:
+          severity: P1
+        annotations:
+          summary: 'HTTP 5xx 超过 0.01%'
+      - alert: SeckillOverloadAtNominalTraffic
+        expr: (sum by (job) (rate(seckill_purchase_requests_total{result="rejected",reason="SYSTEM_BUSY"}[1m])) / sum by (job) (rate(seckill_purchase_requests_total[1m])) > 0.01) and on(job) (sum by (job) (rate(seckill_purchase_requests_total[1m])) <= 50000)
+        labels:
+          severity: P1
+        annotations:
+          summary: '抢购流量在 50k QPS 以内，过载拒绝率超过 1%'

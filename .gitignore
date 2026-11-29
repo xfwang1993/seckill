@@ -1,1 +1,13 @@
 target/
+*.class
+*.jar
+*.war
+*.log
+.DS_Store
+.idea/
+*.iml
+.vscode/
+*.tmp
+*.swp
+heapdump.hprof
+Thumbs.db

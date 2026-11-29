@@ -1,0 +1,172 @@
+syntax = "proto3";
+
+package com.xfwang1993.seckill.contracts.outbound.v1;
+
+option java_multiple_files = true;
+option java_package = "com.xfwang1993.seckill.infrastructure.rpc.proto.v1";
+
+// ============================================================================
+// Outbound gRPC contracts aligned with specs/001-seckill/contracts/grpc-outbound.proto
+// ============================================================================
+
+service AuthService {
+  rpc VerifyCookie(VerifyCookieRequest) returns (VerifyCookieResponse);
+}
+
+message VerifyCookieRequest {
+  string cookie_header = 1;
+}
+
+message VerifyCookieResponse {
+  bool valid = 1;
+  string user_id = 2;
+  string reject_reason = 3;
+}
+
+service InventoryService {
+  rpc BatchGetSkuInfo(BatchGetSkuInfoRequest) returns (BatchGetSkuInfoResponse);
+  rpc DeductChannelInventory(DeductChannelInventoryRequest) returns (DeductChannelInventoryResponse);
+  rpc QueryChannelDeductionLedger(QueryChannelDeductionLedgerRequest) returns (QueryChannelDeductionLedgerResponse);
+}
+
+message BatchGetSkuInfoRequest {
+  repeated string sku_ids = 1;
+}
+
+message SkuInfo {
+  string sku_id = 1;
+  string sku_name = 2;
+  string image_url = 3;
+  bool exists = 4;
+}
+
+message BatchGetSkuInfoResponse {
+  repeated SkuInfo items = 1;
+}
+
+message DeductChannelInventoryRequest {
+  string idempotency_key = 1;
+  string campaign_id = 2;
+  string sku_id = 3;
+  int32 quantity = 4;
+  int64 paid_at_epoch_ms = 5;
+}
+
+enum DeductChannelStatus {
+  DEDUCT_CHANNEL_STATUS_UNSPECIFIED = 0;
+  DEDUCT_CHANNEL_STATUS_DEDUCTED = 1;
+  DEDUCT_CHANNEL_STATUS_ALREADY_DEDUCTED = 2;
+  DEDUCT_CHANNEL_STATUS_INSUFFICIENT = 3;
+  DEDUCT_CHANNEL_STATUS_RETRYABLE_ERROR = 4;
+}
+
+message DeductChannelInventoryResponse {
+  DeductChannelStatus status = 1;
+  string external_deduct_id = 2;
+  string error_message = 3;
+}
+
+message QueryChannelDeductionLedgerRequest {
+  string campaign_id = 1;
+  string sku_id = 2;
+  int64 start_epoch_ms = 3;
+  int64 end_epoch_ms = 4;
+  string page_token = 5;
+  int32 page_size = 6;
+}
+
+message ChannelDeductionLedgerItem {
+  string idempotency_key = 1;
+  string campaign_id = 2;
+  string sku_id = 3;
+  int32 quantity = 4;
+  string external_deduct_id = 5;
+  int64 deducted_at_epoch_ms = 6;
+}
+
+message QueryChannelDeductionLedgerResponse {
+  repeated ChannelDeductionLedgerItem items = 1;
+  string next_page_token = 2;
+}
+
+service PaymentService {
+  rpc CreatePayment(CreatePaymentRequest) returns (CreatePaymentResponse);
+  rpc QueryPaymentStatus(QueryPaymentStatusRequest) returns (QueryPaymentStatusResponse);
+  rpc Refund(RefundRequest) returns (RefundResponse);
+  rpc QueryPaymentReconciliationRecords(QueryPaymentReconciliationRequest) returns (QueryPaymentReconciliationResponse);
+}
+
+message CreatePaymentRequest {
+  string idempotency_key = 1;
+  string user_id = 2;
+  string sku_id = 3;
+  int32 quantity = 4;
+}
+
+message CreatePaymentResponse {
+  string payment_id = 1;
+  int64 created_at_epoch_ms = 2;
+  bool already_existed = 3;
+}
+
+message QueryPaymentStatusRequest {
+  string payment_id = 1;
+}
+
+enum RemotePaymentStatus {
+  REMOTE_PAYMENT_STATUS_UNSPECIFIED = 0;
+  REMOTE_PAYMENT_STATUS_UNPAID = 1;
+  REMOTE_PAYMENT_STATUS_PAID = 2;
+  REMOTE_PAYMENT_STATUS_FAILED = 3;
+  REMOTE_PAYMENT_STATUS_CLOSED = 4;
+  REMOTE_PAYMENT_STATUS_NOT_FOUND = 5;
+}
+
+message QueryPaymentStatusResponse {
+  string payment_id = 1;
+  string order_id = 2;
+  RemotePaymentStatus status = 3;
+  int64 paid_at_epoch_ms = 4;
+  string paid_amount = 5;
+}
+
+message RefundRequest {
+  string payment_id = 1;
+  string order_id = 2;
+  string reason = 3;
+}
+
+enum RemoteRefundStatus {
+  REMOTE_REFUND_STATUS_UNSPECIFIED = 0;
+  REMOTE_REFUND_STATUS_REFUNDED = 1;
+  REMOTE_REFUND_STATUS_REFUND_FAILED = 2;
+  REMOTE_REFUND_STATUS_PROCESSING = 3;
+}
+
+message RefundResponse {
+  string payment_id = 1;
+  string external_refund_id = 2;
+  RemoteRefundStatus status = 3;
+  string fail_reason = 4;
+}
+
+message QueryPaymentReconciliationRequest {
+  int64 start_epoch_ms = 1;
+  int64 end_epoch_ms = 2;
+  string page_token = 3;
+  int32 page_size = 4;
+}
+
+message PaymentReconciliationItem {
+  string payment_id = 1;
+  string order_id = 2;
+  RemotePaymentStatus payment_status = 3;
+  RemoteRefundStatus refund_status = 4;
+  int64 paid_at_epoch_ms = 5;
+  string paid_amount = 6;
+}
+
+message QueryPaymentReconciliationResponse {
+  repeated PaymentReconciliationItem items = 1;
+  string next_page_token = 2;
+}
