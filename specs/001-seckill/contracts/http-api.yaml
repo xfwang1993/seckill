@@ -1,0 +1,976 @@
+openapi: 3.1.0
+info:
+  title: Seckill Service HTTP API Contract
+  version: 1.5.0
+  description: |
+    秒杀系统 HTTP 接口契约，严格对齐 `.specify/requirements.md`（v1.5）与 `docs/implementation-standards.md`。
+    - C 端鉴权：请求头 `Cookie` 经外部认证服务校验（未携带或无效返回 `UNAUTHENTICATED`；认证服务不可用返回 `SYSTEM_BUSY`）。
+    - 运营端鉴权：平台统一认证头（`Authorization` / 网关透传运营身份），无权限返回 `FORBIDDEN`。
+    - 支付回调：可信来源验签（`X-Payment-Signature` + `X-Payment-Timestamp`），不可信来源拒绝并告警。
+    - 时间格式：统一 UTC ISO-8601 毫秒级时间戳，所有时间判定以本系统服务端时间为准（C-12）。
+
+servers:
+  - url: /api/v1
+
+tags:
+  - name: C-End Campaign
+    description: 用户浏览活动与商品库存状态（FR-4，无需登录）
+  - name: C-End Purchase
+    description: 抢购请求受理与凭证结果查询（FR-5、FR-6、FR-7）
+  - name: C-End Order
+    description: 用户订单列表、详情、获取/补建支付单与主动取消（FR-8、FR-9、FR-12、FR-15）
+  - name: Ops Campaign
+    description: 运营创建、整量修改、取消活动与按活动查询库存（FR-1、FR-2、FR-14、FR-16）
+  - name: Internal Payment Callback
+    description: 支付系统异步通知入口（FR-10）
+
+paths:
+  /campaigns:
+    get:
+      tags: [C-End Campaign]
+      summary: 查询未开始和进行中的活动列表（FR-4.1）
+      description: 仅返回状态为 `NOT_STARTED` 与 `IN_PROGRESS` 的活动，不含已结束和已取消（C-10）。
+      responses:
+        '200':
+          description: 活动列表
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CampaignSummary'
+
+  /campaigns/{campaignId}:
+    get:
+      tags: [C-End Campaign]
+      summary: 查询活动详情及 SKU 库存标识（FR-4.2 ~ FR-4.6）
+      description: |
+        - 库存仅返回 `IN_STOCK` / `SOLD_OUT`，不返回具体数量（BR-17）。
+        - 外部商品系统查询 SKU 详情失败时降级展示（保留 SKU ID、活动价、限购 1、库存标识，FR-4.6）。
+      parameters:
+        - $ref: '#/components/parameters/CampaignIdPath'
+      responses:
+        '200':
+          description: 活动详情（含 NOT_STARTED / IN_PROGRESS / ENDED 状态活动；仅不存在返回 404，已取消返回 410，符合 FR-4.2 / FR-4.5）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CampaignDetail'
+        '404':
+          description: 活动不存在（ACTIVITY_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '410':
+          description: 活动已取消（ACTIVITY_CANCELED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /campaigns/{campaignId}/purchases:
+    post:
+      tags: [C-End Purchase]
+      summary: 提交抢购请求（FR-5、FR-6）
+      description: |
+        - 前端无需传入购买件数，默认固定 1 件（C-1、FR-5.2）。
+        - 严格遵守 BR-21 校验顺序：`UNAUTHENTICATED` → `INVALID_PARAMETER` → `TOO_MANY_REQUESTS` → `SYSTEM_BUSY` → `DUPLICATE_REQUEST`（优先于活动状态，BR-13）→ 活动/SKU/限购/库存校验。
+        - 新请求受理成功返回 `202 Accepted` 及 `ticketId`（状态 `QUEUED`）；重复请求返回 `200 OK` 或 `202 Accepted` 并附原 `ticketId` 与当前结果（不是失败，§7）。
+        - 受理前被拒绝（未登录/参数非法/超限频/过载）不返回凭证（FR-5.8）。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CampaignIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubmitPurchaseRequest'
+      responses:
+        '202':
+          description: 请求已受理排队，或重复请求仍在排队中
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitPurchaseResponse'
+        '200':
+          description: 重复请求（原请求已达成功终态，返回原凭证、订单号与支付单 ID，BR-13）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubmitPurchaseResponse'
+        '400':
+          description: 参数不合法（INVALID_PARAMETER）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: 单用户全局限频 >5 次/秒（TOO_MANY_REQUESTS）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 过载或依赖暂不可用（SYSTEM_BUSY，不占库存、不发凭证，无系统错误语义）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /purchase-tickets/{ticketId}:
+    get:
+      tags: [C-End Purchase]
+      summary: 凭抢购凭证查询抢购结果（FR-7）
+      description: 终态结果永久可查（C-17）；仅本人可查（非本人返回 `FORBIDDEN`）；成功时同步附当前订单状态（§6.2）。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - name: ticketId
+          in: path
+          required: true
+          description: 中签凭证为纯 64 位正整型数字 TSID（`^[0-9]{1,20}$`，与 `seckill_order.ticket_id BIGINT` 一致，无前缀）；快速失败凭证为无状态 HMAC-SHA256 签名串（`F1.<payload>.<hmac>`）
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]{1,256}$'
+      responses:
+        '200':
+          description: 凭证当前状态（QUEUED / SUCCEEDED / FAILED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PurchaseTicketResult'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 查询他人凭证（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 凭证不存在（TICKET_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /orders:
+    get:
+      tags: [C-End Order]
+      summary: 查询当前用户订单列表（FR-8.1、FR-8.2）
+      description: 按 `(createdAt DESC, orderId DESC)` 稳定倒序分页，固定每页 20 条；页码超范围返回空列表与总数；`page <= 0` 或非整数返回 `INVALID_PARAMETER`。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+      responses:
+        '200':
+          description: 订单分页结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPageResponse'
+        '400':
+          description: 页码参数不合法（INVALID_PARAMETER）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /orders/{orderId}:
+    get:
+      tags: [C-End Order]
+      summary: 查询订单详情（FR-8.3 ~ FR-8.7、FR-15.3）
+      description: 返回订单基础信息、活动价、支付单 ID、支付截止时间、支付/取消信息及退款状态（REFUNDING / REFUNDED / REFUND_FAILED）。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 订单详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderDetail'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 查看他人订单（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 订单不存在（ORDER_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /orders/{orderId}/payment:
+    post:
+      tags: [C-End Order]
+      summary: 获取或补建待支付订单的支付单（FR-9.2 ~ FR-9.5、AC-22）
+      description: |
+        - 仅限本人未超时且状态为 `PENDING_PAYMENT` 的订单。
+        - 已关联支付单时幂等返回原 `paymentId` 与 `payExpireTime`；尚未建出时触发补建，成功后重置 `payExpireTime = 补建成功时刻 + 15 分钟`。
+        - 已超时或非待支付状态拒绝并返回 `INVALID_STATE`；支付系统不可用返回 `PAYMENT_UNAVAILABLE`。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 支付单信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderPaymentResponse'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 操作他人订单（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 订单不存在（ORDER_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 非待支付状态或已超过支付截止时间（INVALID_STATE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 支付系统暂不可用（PAYMENT_UNAVAILABLE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /orders/{orderId}/cancel:
+    post:
+      tags: [C-End Order]
+      summary: 用户主动取消待支付订单（FR-12）
+      description: 仅允许本人对 `PENDING_PAYMENT` 订单执行，原子回补本系统库存 +1 并释放限购名额（不调外部增库存）。
+      security:
+        - UserCookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OrderIdPath'
+      responses:
+        '200':
+          description: 取消成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderDetail'
+        '401':
+          description: 未登录（UNAUTHENTICATED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 操作他人订单（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 订单不存在（ORDER_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 订单已支付或已取消（INVALID_STATE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /ops/campaigns:
+    post:
+      tags: [Ops Campaign]
+      summary: 运营创建秒杀活动（FR-1）
+      description: |
+        - 无需传入每人限购字段，默认 1 件（C-1）；不校验同时进行活动数（C-2）；不校验外部渠道库存额度（C-13）。
+        - 必须校验名称 1..64、开始时间 >= 当前 + 5 分钟且 < 结束时间、SKU 1..300 不重复、库存 1..100、活动价 > 0（≤2位小数）、SKU 在外部库存系统存在。
+      security:
+        - OpsPlatformAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpsCampaignUpsertRequest'
+      responses:
+        '201':
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCampaignResponse'
+        '400':
+          description: 参数不合法，附具体字段与原因（INVALID_PARAMETER）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 无运营权限（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 外部商品和库存系统不可用无法校验 SKU（DEPENDENCY_UNAVAILABLE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /ops/campaigns/{campaignId}:
+    put:
+      tags: [Ops Campaign]
+      summary: 运营整量修改活动配置（FR-16）
+      description: |
+        - 仅允许在**活动开始前 5 分钟之前**对 `NOT_STARTED` 活动执行**整量覆盖更新**（BR-3、C-2）。
+        - 进入开始前 5 分钟锁定窗、进行中、已结束或已取消一律拒绝并返回 `INVALID_STATE`。
+        - 校验规则同创建活动（含修改后开始时间 >= 当前 + 5 分钟与 SKU 存在性）。
+      security:
+        - OpsPlatformAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CampaignIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpsCampaignUpsertRequest'
+      responses:
+        '200':
+          description: 整量修改成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCampaignResponse'
+        '400':
+          description: 参数不合法（INVALID_PARAMETER）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: 无运营权限（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 活动不存在（ACTIVITY_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 已进入开始前 5 分钟锁定期或状态不允许修改（INVALID_STATE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 外部商品和库存系统不可用（DEPENDENCY_UNAVAILABLE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /ops/campaigns/{campaignId}/cancel:
+    post:
+      tags: [Ops Campaign]
+      summary: 运营取消未开始活动（FR-2）
+      description: 仅允许在**活动开始前 5 分钟之前**取消 `NOT_STARTED` 活动；否则返回 `INVALID_STATE`（BR-3）。
+      security:
+        - OpsPlatformAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CampaignIdPath'
+      responses:
+        '200':
+          description: 取消成功
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsCampaignResponse'
+        '403':
+          description: 无运营权限（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 活动不存在（ACTIVITY_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: 开始前 5 分钟内或非未开始状态（INVALID_STATE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /ops/campaigns/{campaignId}/inventory:
+    get:
+      tags: [Ops Campaign]
+      summary: 运营按活动查询库存汇总与明细（FR-14）
+      description: 必填 `campaignId`，可选 `skuId` 过滤（不支持跨活动反查 SKU，FR-14.2）；返回四项指标与活动汇总，变更 ≤ 1 秒可见。
+      security:
+        - OpsPlatformAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CampaignIdPath'
+        - name: skuId
+          in: query
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        '200':
+          description: 活动库存明细与汇总
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpsInventoryResponse'
+        '403':
+          description: 无运营权限（FORBIDDEN）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 活动不存在（ACTIVITY_NOT_FOUND）或 SKU 不在活动内（SKU_NOT_IN_ACTIVITY）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /internal/callbacks/payment:
+    post:
+      tags: [Internal Payment Callback]
+      summary: 接收支付系统异步支付结果通知（FR-10）
+      description: |
+        - 验签失败返回 `403` 并记录安全告警，不改变任何订单（FR-10.6）。
+        - 订单不存在返回 `404`（结果码 `ORDER_NOT_FOUND`）并记录告警（FR-10.6）。
+        - 幂等处理成功（含重复通知、迟到需退款、支付失败取消）返回 `200`（`ack=PROCESSED`）。
+        - 本系统依赖暂不可用（如 MySQL 不可用）返回 `503`，不回应已处理以便支付系统重发（FR-10.8）。
+      parameters:
+        - name: X-Payment-Signature
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Payment-Timestamp
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentNotificationRequest'
+      responses:
+        '200':
+          description: 已幂等处理（PROCESSED）
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ack]
+                properties:
+                  ack:
+                    type: string
+                    enum: [PROCESSED]
+        '403':
+          description: 来源签名验证失败
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: 通知对应订单不存在（ORDER_NOT_FOUND）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: 系统暂不可用，请支付方稍后重发（FR-10.8）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    UserCookieAuth:
+      type: apiKey
+      in: header
+      name: Cookie
+    OpsPlatformAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    CampaignIdPath:
+      name: campaignId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9]{1,20}$'
+    OrderIdPath:
+      name: orderId
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9]{1,20}$'
+
+  schemas:
+    CampaignStatus:
+      type: string
+      enum: [NOT_STARTED, IN_PROGRESS, ENDED, CANCELED]
+
+    StockIndicator:
+      type: string
+      enum: [IN_STOCK, SOLD_OUT]
+
+    TicketStatus:
+      type: string
+      enum: [QUEUED, SUCCEEDED, FAILED]
+
+    OrderStatus:
+      type: string
+      enum: [PENDING_PAYMENT, PAID, CANCELED]
+
+    CancelReason:
+      type: string
+      enum: [TIMEOUT, USER_CANCEL, PAYMENT_FAILED]
+
+    RefundStatus:
+      type: string
+      enum: [NONE, REFUNDING, REFUNDED, REFUND_FAILED]
+
+    BusinessErrorCode:
+      type: string
+      description: 完整对应 spec.md §7 全部 18 个业务错误标识
+      enum:
+        - UNAUTHENTICATED
+        - INVALID_PARAMETER
+        - ACTIVITY_NOT_FOUND
+        - ACTIVITY_CANCELED
+        - ACTIVITY_NOT_STARTED
+        - ACTIVITY_ENDED
+        - SKU_NOT_IN_ACTIVITY
+        - OUT_OF_STOCK
+        - PURCHASE_LIMIT_EXCEEDED
+        - DUPLICATE_REQUEST
+        - TOO_MANY_REQUESTS
+        - SYSTEM_BUSY
+        - ORDER_NOT_FOUND
+        - TICKET_NOT_FOUND
+        - FORBIDDEN
+        - INVALID_STATE
+        - PAYMENT_UNAVAILABLE
+        - DEPENDENCY_UNAVAILABLE
+
+    ErrorResponse:
+      type: object
+      required: [code, message, retryable, traceId]
+      properties:
+        code:
+          $ref: '#/components/schemas/BusinessErrorCode'
+        message:
+          type: string
+          description: 面向用户/运营的稳定提示文案，严禁透出堆栈或 SQL
+        retryable:
+          type: boolean
+        details:
+          type: array
+          description: 参数不合法时的具体字段错误或不存在的 SKU 列表
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              reason:
+                type: string
+        currentState:
+          type: string
+          description: INVALID_STATE 时附带的当前状态
+        traceId:
+          type: string
+
+    CampaignSummary:
+      type: object
+      required: [campaignId, name, startTime, endTime, status]
+      properties:
+        campaignId:
+          type: string
+        name:
+          type: string
+          maxLength: 64
+        startTime:
+          type: string
+          format: date-time
+        endTime:
+          type: string
+          format: date-time
+        status:
+          $ref: '#/components/schemas/CampaignStatus'
+
+    CampaignDetail:
+      allOf:
+        - $ref: '#/components/schemas/CampaignSummary'
+        - type: object
+          required: [skus]
+          properties:
+            skus:
+              type: array
+              items:
+                type: object
+                required: [skuId, activityPrice, perUserLimit, stockStatus, skuInfoDegraded]
+                properties:
+                  skuId:
+                    type: string
+                  skuName:
+                    type: string
+                    nullable: true
+                    description: 外部商品服务降级时可回退为 skuId
+                  imageUrl:
+                    type: string
+                    nullable: true
+                  activityPrice:
+                    type: string
+                    pattern: '^[0-9]+(\.[0-9]{1,2})?$'
+                  perUserLimit:
+                    type: integer
+                    const: 1
+                  stockStatus:
+                    $ref: '#/components/schemas/StockIndicator'
+                  skuInfoDegraded:
+                    type: boolean
+
+    SubmitPurchaseRequest:
+      type: object
+      required: [skuId]
+      description: 无需传入购买件数，默认固定 1 件（C-1）
+      properties:
+        skuId:
+          type: string
+          minLength: 1
+          maxLength: 64
+
+    SubmitPurchaseResponse:
+      type: object
+      required: [ticketId, status, duplicate]
+      properties:
+        ticketId:
+          type: string
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        duplicate:
+          type: boolean
+          description: true 表示命中 BR-13 重复请求（非失败），返回原凭证和当前结果
+        code:
+          type: string
+          enum: [DUPLICATE_REQUEST]
+          nullable: true
+        message:
+          type: string
+          nullable: true
+        orderId:
+          type: string
+          nullable: true
+        paymentId:
+          type: string
+          nullable: true
+        orderStatus:
+          $ref: '#/components/schemas/OrderStatus'
+          nullable: true
+
+    PurchaseTicketResult:
+      type: object
+      required: [ticketId, campaignId, skuId, status]
+      properties:
+        ticketId:
+          type: string
+        campaignId:
+          type: string
+        skuId:
+          type: string
+        status:
+          $ref: '#/components/schemas/TicketStatus'
+        orderId:
+          type: string
+          nullable: true
+        paymentId:
+          type: string
+          nullable: true
+        orderStatus:
+          $ref: '#/components/schemas/OrderStatus'
+          nullable: true
+        failCode:
+          $ref: '#/components/schemas/BusinessErrorCode'
+          nullable: true
+        failMessage:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        finalizedAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    OrderDetail:
+      type: object
+      required: [orderId, campaignId, skuId, quantity, activityPrice, status, createdAt, payExpireTime, refundStatus]
+      properties:
+        orderId:
+          type: string
+        campaignId:
+          type: string
+        skuId:
+          type: string
+        quantity:
+          type: integer
+          const: 1
+        activityPrice:
+          type: string
+        paymentId:
+          type: string
+          nullable: true
+        status:
+          $ref: '#/components/schemas/OrderStatus'
+        createdAt:
+          type: string
+          format: date-time
+        payExpireTime:
+          type: string
+          format: date-time
+        paidAt:
+          type: string
+          format: date-time
+          nullable: true
+        paidAmount:
+          type: string
+          nullable: true
+          description: 仅展示支付系统通知的实付金额
+        cancelReason:
+          $ref: '#/components/schemas/CancelReason'
+          nullable: true
+        canceledAt:
+          type: string
+          format: date-time
+          nullable: true
+        refundStatus:
+          $ref: '#/components/schemas/RefundStatus'
+
+    OrderPageResponse:
+      type: object
+      required: [page, pageSize, total, items]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        pageSize:
+          type: integer
+          const: 20
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderDetail'
+
+    OrderPaymentResponse:
+      type: object
+      required: [orderId, paymentId, payExpireTime]
+      properties:
+        orderId:
+          type: string
+        paymentId:
+          type: string
+        payExpireTime:
+          type: string
+          format: date-time
+
+    OpsCampaignUpsertRequest:
+      type: object
+      required: [name, startTime, endTime, skus]
+      description: 运营创建或整量修改请求；无需传每人限购字段（默认 1 件）
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        startTime:
+          type: string
+          format: date-time
+        endTime:
+          type: string
+          format: date-time
+        skus:
+          type: array
+          minItems: 1
+          maxItems: 300
+          items:
+            type: object
+            required: [skuId, activityPrice, totalStock]
+            properties:
+              skuId:
+                type: string
+                minLength: 1
+                maxLength: 64
+              activityPrice:
+                type: string
+                pattern: '^[0-9]+(\.[0-9]{1,2})?$'
+                description: 活动价十进制字符串（须严格 > 0.00，小数位最多 2 位；业务层拒绝 0/0.0/0.00，避免二进制浮点舍入误差，与 CampaignDetail/OpsCampaignResponse 一致，FR-1.6）
+              totalStock:
+                type: integer
+                minimum: 1
+                maximum: 100
+
+    OpsCampaignResponse:
+      allOf:
+        - $ref: '#/components/schemas/CampaignSummary'
+        - type: object
+          required: [version, skus]
+          properties:
+            version:
+              type: integer
+              format: int64
+            skus:
+              type: array
+              items:
+                type: object
+                required: [skuId, activityPrice, perUserLimit, totalStock]
+                properties:
+                  skuId:
+                    type: string
+                  activityPrice:
+                    type: string
+                  perUserLimit:
+                    type: integer
+                    const: 1
+                  totalStock:
+                    type: integer
+
+    OpsInventoryResponse:
+      type: object
+      required: [campaignId, summary, items]
+      properties:
+        campaignId:
+          type: string
+        summary:
+          $ref: '#/components/schemas/InventorySnapshot'
+        items:
+          type: array
+          items:
+            allOf:
+              - type: object
+                required: [skuId]
+                properties:
+                  skuId:
+                    type: string
+              - $ref: '#/components/schemas/InventorySnapshot'
+
+    InventorySnapshot:
+      type: object
+      required: [totalStock, soldStock, pendingStock, remainingStock]
+      properties:
+        totalStock:
+          type: integer
+          minimum: 0
+        soldStock:
+          type: integer
+          minimum: 0
+        pendingStock:
+          type: integer
+          minimum: 0
+        remainingStock:
+          type: integer
+          minimum: 0
+
+    PaymentNotificationRequest:
+      type: object
+      required: [paymentId, orderId, eventType, eventTime]
+      properties:
+        paymentId:
+          type: string
+          minLength: 1
+          maxLength: 64
+        orderId:
+          type: string
+          pattern: '^[0-9]{1,20}$'
+        eventType:
+          type: string
+          enum: [PAID, FAILED]
+        paidAmount:
+          type: string
+          nullable: true
+          description: 仅记录用于展示与对账，不做金额拦截校验（FR-10.7、C-14）
+        eventTime:
+          type: string
+          format: date-time

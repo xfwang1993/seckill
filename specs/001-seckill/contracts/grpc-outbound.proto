@@ -1,0 +1,214 @@
+syntax = "proto3";
+
+package com.xfwang1993.seckill.contracts.outbound.v1;
+
+option java_multiple_files = true;
+option java_package = "com.xfwang1993.seckill.infrastructure.rpc.proto.v1";
+
+// ============================================================================
+// 外部依赖出站 gRPC 契约（对齐 spec.md §2.1、C-11/C-13/C-14/C-15/C-18 与
+// docs/implementation-standards.md §1 & §2）
+//
+// 通用约定：
+// 1. 所有方法使用业务动作命名，由 infrastructure 适配器完成生成类型与 application 类型转换。
+// 2. 所有写操作显式携带 idempotency_key；调用方超时重试沿用原键。
+// 3. 未来删除字段必须通过 reserved 保留编号与名称，新增可选字段保持前后兼容。
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. 外部认证服务（C-11：支持 50,000 QPS）
+//    Deadline: 50ms | 重试：仅 UNAVAILABLE 在剩余预算内最多 1 次（过载时 0 次）
+//    故障策略：Fail-Closed，返回 SYSTEM_BUSY，严禁放行未认证请求（FR-5.1）
+// ----------------------------------------------------------------------------
+service AuthService {
+  rpc VerifyCookie(VerifyCookieRequest) returns (VerifyCookieResponse);
+}
+
+message VerifyCookieRequest {
+  string cookie_header = 1; // 原始 Cookie 头，严禁记入任何日志
+}
+
+message VerifyCookieResponse {
+  bool valid = 1;
+  string user_id = 2;       // valid=true 时必填
+  string reject_reason = 3; // valid=false 时可选，仅用于内部指标归类
+}
+
+// ----------------------------------------------------------------------------
+// 2. 外部商品和库存系统（C-13、FR-1.7、FR-4.2、FR-10.9、对账）
+//    - 运营建/改活动仅调用 BatchGetSkuInfo 校验 SKU 存在，不校验渠道库存额度
+//    - 抢购下单禁止实时扣减；仅在订单 PAID 后异步调用 DeductChannelInventory
+//    - 取消待支付订单严禁调用任何外部增加库存接口（FR-13.5）
+// ----------------------------------------------------------------------------
+service InventoryService {
+  // 批量查询 SKU 主数据与存在性（运营建/改活动 & C 端浏览缓存回源）
+  // Deadline: 150ms | 幂等只读
+  rpc BatchGetSkuInfo(BatchGetSkuInfoRequest) returns (BatchGetSkuInfoResponse);
+
+  // 订单支付成功后离线异步扣减秒杀渠道库存（固定 1 件）
+  // Deadline: 1000ms | 幂等键: idempotency_key = order_id（同一订单重复调用必须返回 ALREADY_DEDUCTED）
+  rpc DeductChannelInventory(DeductChannelInventoryRequest) returns (DeductChannelInventoryResponse);
+
+  // 跨系统对账：按活动/SKU/时间窗分页查询外部秒杀渠道扣减流水（L3 终态 & T+1 对账）
+  // Deadline: 3000ms | 幂等只读，运行在独立低优先级对账线程池
+  rpc QueryChannelDeductionLedger(QueryChannelDeductionLedgerRequest) returns (QueryChannelDeductionLedgerResponse);
+}
+
+message BatchGetSkuInfoRequest {
+  repeated string sku_ids = 1; // 单次最多 300 个（与单活动 SKU 上限一致）
+}
+
+message SkuInfo {
+  string sku_id = 1;
+  string sku_name = 2;
+  string image_url = 3;
+  bool exists = 4;
+}
+
+message BatchGetSkuInfoResponse {
+  repeated SkuInfo items = 1;
+}
+
+message DeductChannelInventoryRequest {
+  string idempotency_key = 1; // 必填，固定传入本系统 order_id
+  string campaign_id = 2;     // 透传用于外部审计与对账分组
+  string sku_id = 3;
+  int32 quantity = 4;         // 本期固定为 1
+  int64 paid_at_epoch_ms = 5; // 订单支付成功 UTC 毫秒时间戳
+}
+
+enum DeductChannelStatus {
+  DEDUCT_CHANNEL_STATUS_UNSPECIFIED = 0;
+  DEDUCT_CHANNEL_STATUS_DEDUCTED = 1;         // 首次扣减成功
+  DEDUCT_CHANNEL_STATUS_ALREADY_DEDUCTED = 2; // 幂等命中（视作成功）
+  DEDUCT_CHANNEL_STATUS_INSUFFICIENT = 3;     // 外部渠道池不足（需持续重试 + P1 告警）
+  DEDUCT_CHANNEL_STATUS_RETRYABLE_ERROR = 4;  // 暂时性异常，可按原键重试
+}
+
+message DeductChannelInventoryResponse {
+  DeductChannelStatus status = 1;
+  string external_deduct_id = 2;
+  string error_message = 3;
+}
+
+message QueryChannelDeductionLedgerRequest {
+  string campaign_id = 1;
+  string sku_id = 2;          // 可选
+  int64 start_epoch_ms = 3;
+  int64 end_epoch_ms = 4;
+  string page_token = 5;
+  int32 page_size = 6;        // 最大 500
+}
+
+message ChannelDeductionLedgerItem {
+  string idempotency_key = 1; // 对应本系统 order_id
+  string campaign_id = 2;
+  string sku_id = 3;
+  int32 quantity = 4;
+  string external_deduct_id = 5;
+  int64 deducted_at_epoch_ms = 6;
+}
+
+message QueryChannelDeductionLedgerResponse {
+  repeated ChannelDeductionLedgerItem items = 1;
+  string next_page_token = 2;
+}
+
+// ----------------------------------------------------------------------------
+// 3. 外部支付系统（C-14、C-15、C-18、FR-9、FR-11.2、FR-15、对账）
+//    - CreatePayment 仅传 user_id、sku_id、quantity(=1) 及幂等键 order_id，不传应付金额（C-14）
+//    - QueryPaymentStatus 供超时取消前强制反查与准实时对账使用（C-18）
+//    - Refund 同步返回退款结果，按 payment_id 幂等（C-15）
+// ----------------------------------------------------------------------------
+service PaymentService {
+  // 创建支付单（抢购成功事务外自动调用 & 故障恢复异步/手动补建）
+  // Deadline: 800ms | 幂等键: idempotency_key = order_id（已创建时返回原 payment_id 与原 created_at）
+  rpc CreatePayment(CreatePaymentRequest) returns (CreatePaymentResponse);
+
+  // 查询单笔支付单实时状态（FR-11.2 超时取消前强制反查 & 增量对账）
+  // Deadline: 1000ms | 幂等只读
+  rpc QueryPaymentStatus(QueryPaymentStatusRequest) returns (QueryPaymentStatusResponse);
+
+  // 发起同步退款（迟到支付 / 重复支付，FR-15）
+  // Deadline: 1500ms | 幂等键: payment_id（同一支付单只退款一次）
+  rpc Refund(RefundRequest) returns (RefundResponse);
+
+  // 跨系统对账：按时间窗分页拉取秒杀来源的支付/退款账单（L3 终态 & T+1 双向对账）
+  // Deadline: 3000ms | 幂等只读
+  rpc QueryPaymentReconciliationRecords(QueryPaymentReconciliationRequest) returns (QueryPaymentReconciliationResponse);
+}
+
+message CreatePaymentRequest {
+  string idempotency_key = 1; // 必填，固定传入 order_id
+  string user_id = 2;
+  string sku_id = 3;
+  int32 quantity = 4;         // 本期固定为 1；不传应付金额（C-14、BR-9）
+}
+
+message CreatePaymentResponse {
+  string payment_id = 1;
+  int64 created_at_epoch_ms = 2; // 本系统据此计算 pay_expire_time = created_at + 15 分钟
+  bool already_existed = 3;      // 幂等重放命中标志
+}
+
+message QueryPaymentStatusRequest {
+  string payment_id = 1;
+}
+
+enum RemotePaymentStatus {
+  REMOTE_PAYMENT_STATUS_UNSPECIFIED = 0;
+  REMOTE_PAYMENT_STATUS_UNPAID = 1;
+  REMOTE_PAYMENT_STATUS_PAID = 2;
+  REMOTE_PAYMENT_STATUS_FAILED = 3;
+  REMOTE_PAYMENT_STATUS_CLOSED = 4;
+  REMOTE_PAYMENT_STATUS_NOT_FOUND = 5;
+}
+
+message QueryPaymentStatusResponse {
+  string payment_id = 1;
+  string order_id = 2;
+  RemotePaymentStatus status = 3;
+  int64 paid_at_epoch_ms = 4;  // status=PAID 时有值
+  string paid_amount = 5;      // 仅用于展示与对账记账，不做拦截（FR-10.7）
+}
+
+message RefundRequest {
+  string payment_id = 1;       // 必填，同时作为退款幂等键（BR-15）
+  string order_id = 2;
+  string reason = 3;           // LATE_PAYMENT_AFTER_CANCEL / DUPLICATE_PAYMENT / RECONCILE_COMPENSATION
+}
+
+enum RemoteRefundStatus {
+  REMOTE_REFUND_STATUS_UNSPECIFIED = 0;
+  REMOTE_REFUND_STATUS_REFUNDED = 1;      // 同步退款成功（含已退幂等返回）
+  REMOTE_REFUND_STATUS_REFUND_FAILED = 2; // 同步返回明确退款失败
+  REMOTE_REFUND_STATUS_PROCESSING = 3;    // 支付侧处理中，需保持 REFUNDING 稍后重试
+}
+
+message RefundResponse {
+  string payment_id = 1;
+  string external_refund_id = 2;
+  RemoteRefundStatus status = 3;
+  string fail_reason = 4;
+}
+
+message QueryPaymentReconciliationRequest {
+  int64 start_epoch_ms = 1;
+  int64 end_epoch_ms = 2;
+  string page_token = 3;
+  int32 page_size = 4; // 最大 500
+}
+
+message PaymentReconciliationItem {
+  string payment_id = 1;
+  string order_id = 2;
+  RemotePaymentStatus payment_status = 3;
+  RemoteRefundStatus refund_status = 4;
+  int64 paid_at_epoch_ms = 5;
+  string paid_amount = 6;
+}
+
+message QueryPaymentReconciliationResponse {
+  repeated PaymentReconciliationItem items = 1;
+  string next_page_token = 2;
+}
