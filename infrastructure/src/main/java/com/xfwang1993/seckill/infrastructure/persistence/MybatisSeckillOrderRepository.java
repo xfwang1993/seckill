@@ -98,8 +98,14 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
     }
 
     @Override
-    public boolean casTransitionToPaid(long orderId, String paymentId, Instant paidAt, BigDecimal paidAmount, Instant updatedAt) {
-        return mapper.casTransitionToPaid(orderId, paymentId, paidAt, paidAmount, updatedAt) == 1;
+    public boolean casTransitionToPaid(
+            long orderId,
+            String paymentId,
+            Instant paidAt,
+            Instant paidEventTime,
+            BigDecimal paidAmount,
+            Instant updatedAt) {
+        return mapper.casTransitionToPaid(orderId, paymentId, paidAt, paidEventTime, paidAmount, updatedAt) == 1;
     }
 
     @Override
@@ -143,8 +149,25 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
     }
 
     @Override
+    public long countExpiredPendingOrders(Instant cutoff) {
+        return mapper.countExpiredPending(cutoff);
+    }
+
+    @Override
     public List<SeckillOrder> findPendingPaymentCreateForCompensate(Instant updatedBefore, int limit) {
         return mapper.selectPendingPaymentSync(updatedBefore, limit).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<SeckillOrder> findPendingPaymentCreateForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return mapper.selectPendingPaymentSyncPaged(updatedBefore, afterUpdatedAt, afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public long countPendingPaymentCreateForCompensate(Instant updatedBefore) {
+        return mapper.countPendingPaymentSync(updatedBefore);
     }
 
     @Override
@@ -153,8 +176,32 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
     }
 
     @Override
+    public List<SeckillOrder> findPendingChannelDeductForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return mapper.selectPendingChannelDeductPaged(updatedBefore, afterUpdatedAt, afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public long countPendingChannelDeductForCompensate(Instant updatedBefore) {
+        return mapper.countPendingChannelDeduct(updatedBefore);
+    }
+
+    @Override
     public List<SeckillOrder> findUnsyncedCanceledForCompensate(Instant updatedBefore, int limit) {
         return mapper.selectUnsyncedCanceled(updatedBefore, limit).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<SeckillOrder> findUnsyncedCanceledForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return mapper.selectUnsyncedCanceledPaged(updatedBefore, afterUpdatedAt, afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public long countUnsyncedCanceledForCompensate(Instant updatedBefore) {
+        return mapper.countUnsyncedCanceled(updatedBefore);
     }
 
     @Override
@@ -163,13 +210,33 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
     }
 
     @Override
+    public List<SeckillOrder> findCanceledWithPaymentBetween(
+            Instant from, Instant to, Instant afterCanceledAt, long afterOrderId, int limit) {
+        return mapper.selectCanceledWithPaymentBetweenPaged(from, to, afterCanceledAt, afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
     public List<SeckillOrder> findPaidWithNoneChannelDeduct(int limit) {
         return mapper.selectPaidWithNoneChannelDeduct(limit).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
     }
 
     @Override
+    public List<SeckillOrder> findPaidWithNoneChannelDeduct(long afterOrderId, int limit) {
+        return mapper.selectPaidWithNoneChannelDeductPaged(afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
     public List<SeckillOrder> findPaidBetween(Long campaignId, Instant start, Instant end) {
         return mapper.selectPaidBetween(campaignId, start, end).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<SeckillOrder> findPaidBetween(
+            Long campaignId, Instant start, Instant end, Instant afterPaidAt, long afterOrderId, int limit) {
+        return mapper.selectPaidBetweenPaged(campaignId, start, end, afterPaidAt, afterOrderId, limit)
+                .stream().map(MybatisSeckillOrderRepository::toDomain).toList();
     }
 
     @Override
@@ -180,6 +247,11 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
     @Override
     public List<SeckillOrder> findByCampaignAndSku(long campaignId, String skuId) {
         return mapper.selectByCampaignAndSku(campaignId, skuId).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<SeckillOrder> findActiveByCampaignAndSku(long campaignId, String skuId) {
+        return mapper.selectActiveByCampaignAndSku(campaignId, skuId).stream().map(MybatisSeckillOrderRepository::toDomain).toList();
     }
 
     @Override
@@ -207,6 +279,7 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
         po.paymentCreatedAt = o.paymentCreatedAt();
         po.payExpireTime = o.payExpireTime();
         po.paidAt = o.paidAt();
+        po.paidEventTime = o.paidEventTime();
         po.paidAmount = o.paidAmount();
         po.cancelReason = o.cancelReason() == null ? null : o.cancelReason().name();
         po.canceledAt = o.canceledAt();
@@ -236,6 +309,7 @@ public final class MybatisSeckillOrderRepository implements SeckillOrderReposito
                 po.paymentCreatedAt,
                 po.payExpireTime,
                 po.paidAt,
+                po.paidEventTime,
                 po.paidAmount,
                 po.cancelReason == null ? null : CancelReason.valueOf(po.cancelReason),
                 po.canceledAt,

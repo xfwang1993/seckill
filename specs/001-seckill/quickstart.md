@@ -86,6 +86,7 @@ java \
   -XX:ReservedCodeCacheSize=256m \
   -XX:+AlwaysPreTouch \
   -XX:+UseStringDeduplication \
+  -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/log/seckill/heapdump.hprof \
   -Djdk.tracePinnedThreads=short \
   -Xlog:gc*,gc+stats=info:file=/var/log/seckill/gc.log:time,uptime,level,tags:filecount=10,filesize=50m \
   -Dspring.profiles.active=integrations \

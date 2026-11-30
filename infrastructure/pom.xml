@@ -71,6 +71,7 @@
                     <groupId>tools.jackson.core</groupId>
                     <artifactId>jackson-databind</artifactId>
                 </dependency>
+                <!-- Non-BOM / explicit version pins required for Spring Boot 4.1.3 & JDK 21 integrations compatibility (T135) -->
                 <dependency>
                     <groupId>com.alibaba</groupId>
                     <artifactId>druid</artifactId>
@@ -185,6 +186,8 @@
                     <plugin>
                         <groupId>io.github.ascopes</groupId>
                         <artifactId>protobuf-maven-plugin</artifactId>
+                        <!-- Explicit plugin version pinned for reproducible offline/CI builds (T135) -->
+                        <version>5.1.12</version>
                         <configuration>
                             <protocVersion>${protobuf-java.version}</protocVersion>
                             <binaryMavenPlugins>

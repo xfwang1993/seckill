@@ -144,8 +144,28 @@ public final class RocketMqPurchaseQueueAdapter implements PurchaseQueuePort, Or
         try {
             producer.send(message);
         } catch (ClientException ex) {
-            throw new IllegalStateException("RocketMQ send failed for topic=" + topic + ", key=" + key, ex);
+            boolean ambiguous = isAmbiguousDelivery(ex);
+            throw new PurchaseQueuePort.PublishException(ambiguous,
+                    "RocketMQ send failed for topic=" + topic + ", key=" + key + ", ambiguous=" + ambiguous, ex);
         }
+    }
+
+    private static boolean isAmbiguousDelivery(ClientException ex) {
+        String simpleName = ex.getClass().getSimpleName();
+        if ("BadRequestException".equals(simpleName)
+                || "ForbiddenException".equals(simpleName)
+                || "UnauthorizedException".equals(simpleName)
+                || "NotFoundException".equals(simpleName)
+                || "PayloadTooLargeException".equals(simpleName)
+                || "UnsupportedException".equals(simpleName)) {
+            return false;
+        }
+        String msg = ex.getMessage();
+        if (msg != null && (msg.contains("Connection refused") || msg.contains("is not running") || msg.contains("has been closed"))) {
+            return false;
+        }
+        // Timeouts, transport resets, 5xx, and unknown transport errors may have persisted the message on the broker.
+        return true;
     }
 
 }

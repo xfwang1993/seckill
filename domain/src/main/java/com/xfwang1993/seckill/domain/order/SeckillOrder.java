@@ -27,6 +27,7 @@ public record SeckillOrder(
         Instant paymentCreatedAt,
         Instant payExpireTime,
         Instant paidAt,
+        Instant paidEventTime,
         BigDecimal paidAmount,
         CancelReason cancelReason,
         Instant canceledAt,
@@ -101,6 +102,7 @@ public record SeckillOrder(
                 null,
                 null,
                 null,
+                null,
                 RefundStatus.NONE,
                 PaymentSyncState.PENDING,
                 false,
@@ -135,7 +137,7 @@ public record SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, newPaymentId, newPaymentCreatedAt,
                 newPaymentCreatedAt.plus(PAYMENT_WINDOW),
-                paidAt, paidAmount, cancelReason, canceledAt, refundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, refundStatus,
                 PaymentSyncState.CREATED, false, channelDeductStatus, redisSynced,
                 version + 1, createdAt, now
         );
@@ -145,19 +147,31 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, cancelReason, canceledAt, refundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, refundStatus,
                 paymentSyncState, true, channelDeductStatus, redisSynced,
                 version + 1, createdAt, now
         );
     }
 
     public SeckillOrder withPaid(String confirmedPaymentId, Instant confirmedPaidAt, BigDecimal confirmedPaidAmount, Instant now) {
+        return withPaid(confirmedPaymentId, confirmedPaidAt, confirmedPaidAt, confirmedPaidAmount, now);
+    }
+
+    public SeckillOrder withPaid(
+            String confirmedPaymentId,
+            Instant confirmedPaidAt,
+            Instant confirmedPaidEventTime,
+            BigDecimal confirmedPaidAmount,
+            Instant now) {
         String effectivePaymentId = Objects.requireNonNull(confirmedPaymentId, "confirmedPaymentId");
+        PaymentSyncState nextSync = (paymentCreatedAt == null && paymentRpcAmbiguous)
+                ? PaymentSyncState.PENDING
+                : PaymentSyncState.CREATED;
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 OrderStatus.PAID, 0L, effectivePaymentId, paymentCreatedAt, payExpireTime,
-                confirmedPaidAt, confirmedPaidAmount, null, null, refundStatus,
-                effectivePaymentId != null ? PaymentSyncState.CREATED : paymentSyncState,
+                confirmedPaidAt, confirmedPaidEventTime, confirmedPaidAmount, null, null, refundStatus,
+                nextSync,
                 false, ChannelDeductStatus.PENDING, redisSynced,
                 version + 1, createdAt, now
         );
@@ -168,7 +182,7 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 OrderStatus.CANCELED, orderId, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, reason, now, refundStatus,
+                paidAt, paidEventTime, paidAmount, reason, now, refundStatus,
                 nextPaySync, paymentRpcAmbiguous, channelDeductStatus, false,
                 version + 1, createdAt, now
         );
@@ -178,7 +192,7 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, cancelReason, canceledAt, newRefundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, newRefundStatus,
                 paymentSyncState, paymentRpcAmbiguous, channelDeductStatus, redisSynced,
                 version + 1, createdAt, now
         );
@@ -188,7 +202,7 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, cancelReason, canceledAt, refundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, refundStatus,
                 paymentSyncState, paymentRpcAmbiguous, newStatus, redisSynced,
                 version + 1, createdAt, now
         );
@@ -198,7 +212,7 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, cancelReason, canceledAt, refundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, refundStatus,
                 paymentSyncState, paymentRpcAmbiguous, channelDeductStatus, synced,
                 version + 1, createdAt, now
         );
@@ -208,7 +222,7 @@ public record SeckillOrder(
         return new SeckillOrder(
                 orderId, ticketId, userId, campaignId, skuId, quantity, activityPrice,
                 status, activeKey, paymentId, paymentCreatedAt, payExpireTime,
-                paidAt, paidAmount, cancelReason, canceledAt, refundStatus,
+                paidAt, paidEventTime, paidAmount, cancelReason, canceledAt, refundStatus,
                 paymentSyncState, paymentRpcAmbiguous, channelDeductStatus, redisSynced,
                 version, createdAt, now
         );

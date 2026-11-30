@@ -13,12 +13,16 @@ local setTtl = tonumber(ARGV[3])
 
 local added = redis.call('SADD', restoredKey, orderId)
 if added == 0 then
-    local cur = tonumber(redis.call('GET', stockKey) or '0')
-    return {0, cur}
+    local cur = redis.call('GET', stockKey)
+    return {0, cur and tonumber(cur) or -1}
 end
 redis.call('EXPIRE', restoredKey, setTtl)
 
-local current = tonumber(redis.call('GET', stockKey) or '0')
+local raw = redis.call('GET', stockKey)
+if not raw then
+    return {1, -1}
+end
+local current = tonumber(raw)
 if current < totalStock then
     local nextVal = redis.call('INCR', stockKey)
     return {1, nextVal}

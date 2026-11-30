@@ -30,7 +30,7 @@ import java.util.Objects;
 
 /**
  * Payment asynchronous callback use case handling all 6 conflict/idempotency branches of BR-15
- * (US12, FR-10, AC-8, AC-9, AC-12, AC-24, AC-27, F9).
+ * (US12, FR-10, AC-8, AC-9, AC-12, AC-24, AC-27, F9, T100, T128).
  */
 public final class HandlePaymentNotificationUseCase {
 
@@ -102,7 +102,7 @@ public final class HandlePaymentNotificationUseCase {
             throw new DomainException(BusinessErrorCode.ORDER_NOT_FOUND, "支付回调对应订单不存在");
         }
 
-        Instant effectiveEventTime = command.eventTime() != null ? command.eventTime() : clock.instant();
+        Instant upstreamEventTime = command.eventTime() != null ? command.eventTime() : clock.instant();
         if (command.eventType() == EventType.FAILED) {
             // FR-10.5 / AC-24: Payment failure cancels PENDING_PAYMENT order and restores local stock.
             if (existing.status() == OrderStatus.PENDING_PAYMENT) {
@@ -111,8 +111,10 @@ public final class HandlePaymentNotificationUseCase {
             return;
         }
 
-        // EventType.PAID: record paidAmount without rejecting mismatches (FR-10.7 / C-14).
-        boolean won = promoteToPaidCas(existing, command.paymentId(), effectiveEventTime, command.paidAmount());
+        // EventType.PAID: record paidAmount without rejecting mismatches (FR-10.7 / C-14);
+        // paidAt = first locally processed timestamp, paidEventTime = upstream eventTime (T100).
+        boolean won = promoteToPaidCas(
+                existing, command.paymentId(), upstreamEventTime, command.paidAmount(), "PAYMENT_CALLBACK");
         if (won) {
             return;
         }
@@ -121,14 +123,18 @@ public final class HandlePaymentNotificationUseCase {
         SeckillOrder latest = orderRepository.findById(command.orderId()).orElse(existing);
         if (latest.status() == OrderStatus.PAID) {
             if (command.paymentId().equals(latest.paymentId())) {
-                // Idempotent duplicate callback for same paymentId (AC-8).
+                // Idempotent duplicate callback for same paymentId (AC-8): preserve original paidAt/paidEventTime/paidAmount.
                 return;
             }
-            // BR-15 ③: Duplicate payment with a different paymentId -> keep order PAID, refund extra paymentId.
-            executeRefundUseCase.initiateAndExecute(latest.orderId(), command.paymentId(), RefundReason.DUPLICATE_PAYMENT);
+            // BR-15 ③: Duplicate payment with a different paymentId -> keep order PAID, refund extra paymentId preserving its own amount & event time (T100).
+            executeRefundUseCase.initiateAndExecute(
+                    latest.orderId(), command.paymentId(), RefundReason.DUPLICATE_PAYMENT,
+                    command.paidAmount(), upstreamEventTime);
         } else if (latest.status() == OrderStatus.CANCELED) {
-            // FR-10.3 / AC-9 / AC-12: Late payment on canceled order -> refund without restoring quota or deducting stock.
-            executeRefundUseCase.initiateAndExecute(latest.orderId(), command.paymentId(), RefundReason.LATE_PAYMENT_AFTER_CANCEL);
+            // FR-10.3 / AC-9 / AC-12: Late payment on canceled order -> refund preserving its own amount & event time (T100).
+            executeRefundUseCase.initiateAndExecute(
+                    latest.orderId(), command.paymentId(), RefundReason.LATE_PAYMENT_AFTER_CANCEL,
+                    command.paidAmount(), upstreamEventTime);
         }
     }
 
@@ -137,14 +143,27 @@ public final class HandlePaymentNotificationUseCase {
      * or L2/L3 payment reconciliation (P1 auto-heal).
      */
     public boolean promoteFromRemotePaid(SeckillOrder order, PaymentGatewayPort.PaymentStatusSnapshot snapshot) {
-        Instant paidAt = snapshot.paidAt() != null ? snapshot.paidAt() : clock.instant();
-        return promoteToPaidCas(order, snapshot.paymentId(), paidAt, snapshot.paidAmount());
+        Instant eventTime = snapshot.paidAt() != null ? snapshot.paidAt() : clock.instant();
+        return promoteToPaidCas(order, snapshot.paymentId(), eventTime, snapshot.paidAmount(), "TIMEOUT_VERIFY");
     }
 
-    public boolean promoteToPaidCas(SeckillOrder order, String paymentId, Instant paidAt, BigDecimal paidAmount) {
+    public boolean promoteToPaidCas(SeckillOrder order, String paymentId, Instant paidEventTime, BigDecimal paidAmount) {
+        return promoteToPaidCas(order, paymentId, paidEventTime, paidAmount, "PAYMENT_RECONCILE");
+    }
+
+    public boolean promoteToPaidCas(
+            SeckillOrder order,
+            String paymentId,
+            Instant paidEventTime,
+            BigDecimal paidAmount,
+            String auditSource) {
         Instant now = clock.instant();
+        Instant effectiveEventTime = paidEventTime != null ? paidEventTime : now;
+        String effectiveSource = (auditSource == null || auditSource.isBlank()) ? "PAYMENT_CALLBACK" : auditSource;
         return transactionTemplate.executeInTransaction(() -> {
-            boolean transitioned = orderRepository.casTransitionToPaid(order.orderId(), paymentId, paidAt, paidAmount, now);
+            // T100: paid_at records the first locally processed timestamp (now); paid_event_time preserves upstream event time.
+            boolean transitioned = orderRepository.casTransitionToPaid(
+                    order.orderId(), paymentId, now, effectiveEventTime, paidAmount, now);
             if (!transitioned) {
                 return false;
             }
@@ -153,10 +172,10 @@ public final class HandlePaymentNotificationUseCase {
             }
             transactionTemplate.registerAfterCommit(() -> {
                 refreshRedisPaidBestEffort(order, paymentId, now);
-                emitPaidAudit(order, paymentId, now);
+                emitPaidAuditSafely(order, paymentId, effectiveSource, now);
                 try {
                     orderAsyncEventPort.publishChannelDeduct(
-                            order.orderId(), order.campaignId(), order.skuId(), paidAt, Duration.ZERO);
+                            order.orderId(), order.campaignId(), order.skuId(), now, Duration.ZERO);
                 } catch (RuntimeException ignored) {
                     // Sparse scan (seckill_order_async_compensate) guarantees convergence when MQ is down.
                 }
@@ -167,10 +186,11 @@ public final class HandlePaymentNotificationUseCase {
 
     private void refreshRedisPaidBestEffort(SeckillOrder order, String paymentId, Instant now) {
         BusinessKey key = new BusinessKey(order.userId(), order.campaignId(), order.skuId());
-        Instant campaignEndTime = campaignRepository.findById(order.campaignId())
-                .map(Campaign::endTime)
-                .orElse(now);
         try {
+            // T128: Isolate auxiliary DB lookup inside try/catch so transient DB error never fails committed PAID Tx.
+            Instant campaignEndTime = campaignRepository.findById(order.campaignId())
+                    .map(Campaign::endTime)
+                    .orElse(now);
             // F9: PAID bk TTL = max(7d, campaign.endTime - now + 24h).
             userRateLimitPort.markPaid(key, order.ticketId(), order.orderId(), paymentId, campaignEndTime, now);
         } catch (RuntimeException ignored) {
@@ -188,15 +208,19 @@ public final class HandlePaymentNotificationUseCase {
         }
     }
 
-    private void emitPaidAudit(SeckillOrder order, String paymentId, Instant now) {
-        AuditEvent event = new AuditEvent(
-                idGenerator.nextId(), order.campaignId(), order.skuId(), order.orderId(), order.userId(),
-                AuditEventType.ORDER_PAID, 0, paymentId, "PAID", "PAYMENT_CALLBACK", now
-        );
+    private void emitPaidAuditSafely(SeckillOrder order, String paymentId, String source, Instant now) {
         try {
-            orderAsyncEventPort.publishAuditEvent(event);
-        } catch (RuntimeException ex) {
-            auditEventRepository.saveIgnore(event);
+            AuditEvent event = new AuditEvent(
+                    idGenerator.nextId(), order.campaignId(), order.skuId(), order.orderId(), order.userId(),
+                    AuditEventType.ORDER_PAID, 0, paymentId, "PAID", source, now
+            );
+            try {
+                orderAsyncEventPort.publishAuditEvent(event);
+            } catch (RuntimeException mqEx) {
+                auditEventRepository.saveIgnore(event);
+            }
+        } catch (RuntimeException ignored) {
+            // T128: Never fail committed PAID transaction or block publishChannelDeduct; T103 reconciliation backfills audit.
         }
     }
 }

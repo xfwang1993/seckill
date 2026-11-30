@@ -10,16 +10,22 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
 import org.springframework.web.filter.OncePerRequestFilter;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * High-speed ingress overload protection filter (US13, T067, F10, C-11, NFR-7, AC-16).
+ * High-speed ingress overload protection filter (US13, T067, T104, T105, T114, F10, C-11, NFR-7, AC-16).
  *
- * <p>Preserves local Cookie presence check ({@code UNAUTHENTICATED} -> 401) under normal load (BR-21),
+ * <p>Preserves local Cookie presence and BR-21 local parameter checks under normal/backpressure load,
  * while enforcing a pre-Auth local token bucket (default 5,200 QPS/node, dynamically tunable via Nacos)
  * and bounded in-flight concurrency Semaphores (submit &lt;= 600, total &lt;= 1,500) under 2x 100k overload
  * to protect the 50k external Auth ceiling. Emits pre-serialized static UTF-8 {@code byte[]} bodies bypassing Jackson.
@@ -27,16 +33,24 @@ import java.util.concurrent.atomic.AtomicBoolean;
 @Order(Ordered.HIGHEST_PRECEDENCE + 10)
 public final class IngressOverloadFilter extends OncePerRequestFilter {
 
+    private static final Pattern PURCHASE_SUBMIT_PATH = Pattern.compile("^/api/v1/campaigns/([^/]+)/purchases$");
+    private static final int MAX_BACKPRESSURE_BODY_BYTES = 4096;
+    private static final ObjectMapper BODY_MAPPER = new ObjectMapper();
+
     private static final byte[] STATIC_SYSTEM_BUSY_BYTES =
-            "{\"code\":\"SYSTEM_BUSY\",\"message\":\"活动太火爆，请稍后再试\",\"retryable\":true,\"traceId\":\"\"}"
+            "{\"code\":\"SYSTEM_BUSY\",\"message\":\"活动太火爆了，请稍后再试\",\"retryable\":true,\"traceId\":\"\"}"
                     .getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] STATIC_TOO_MANY_REQUESTS_BYTES =
-            "{\"code\":\"TOO_MANY_REQUESTS\",\"message\":\"请求过于频繁，请稍后再试\",\"retryable\":true,\"traceId\":\"\"}"
+            "{\"code\":\"TOO_MANY_REQUESTS\",\"message\":\"操作太频繁了，请稍后再试\",\"retryable\":true,\"traceId\":\"\"}"
                     .getBytes(StandardCharsets.UTF_8);
 
     private static final byte[] STATIC_UNAUTHENTICATED_BYTES =
-            "{\"code\":\"UNAUTHENTICATED\",\"message\":\"请先登录后再操作\",\"retryable\":false,\"traceId\":\"\"}"
+            "{\"code\":\"UNAUTHENTICATED\",\"message\":\"请先登录后再参与抢购\",\"retryable\":false,\"traceId\":\"\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+
+    private static final byte[] STATIC_INVALID_PARAMETER_BYTES =
+            "{\"code\":\"INVALID_PARAMETER\",\"message\":\"请求参数有误，请检查后重试\",\"retryable\":false,\"traceId\":\"\"}"
                     .getBytes(StandardCharsets.UTF_8);
 
     private final boolean enabled;
@@ -83,6 +97,17 @@ public final class IngressOverloadFilter extends OncePerRequestFilter {
         this.backpressureCircuitOpen.set(open);
     }
 
+    public boolean isBackpressureCircuitOpen() {
+        return backpressureCircuitOpen.get();
+    }
+
+    /** Returns true when ingress is currently saturated or backpressured (used by Auth retry suppression, T116). */
+    public boolean isOverloaded() {
+        return backpressureCircuitOpen.get()
+                || submitConcurrency.availablePermits() == 0
+                || totalConcurrency.availablePermits() == 0;
+    }
+
     public static byte[] staticSystemBusyBytes() {
         return STATIC_SYSTEM_BUSY_BYTES;
     }
@@ -93,6 +118,13 @@ public final class IngressOverloadFilter extends OncePerRequestFilter {
 
     public static byte[] staticUnauthenticatedBytes() {
         return STATIC_UNAUTHENTICATED_BYTES;
+    }
+
+    public static boolean isPurchaseSubmitRoute(HttpServletRequest request) {
+        return request != null
+                && "POST".equalsIgnoreCase(request.getMethod())
+                && request.getRequestURI() != null
+                && PURCHASE_SUBMIT_PATH.matcher(request.getRequestURI()).matches();
     }
 
     @Override
@@ -110,9 +142,11 @@ public final class IngressOverloadFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain)
             throws ServletException, IOException {
-        boolean isPurchaseSubmit = "POST".equalsIgnoreCase(request.getMethod())
-                && request.getRequestURI() != null
-                && request.getRequestURI().endsWith("/purchases");
+        String uri = request.getRequestURI();
+        Matcher submitMatcher = ("POST".equalsIgnoreCase(request.getMethod()) && uri != null)
+                ? PURCHASE_SUBMIT_PATH.matcher(uri)
+                : null;
+        boolean isPurchaseSubmit = submitMatcher != null && submitMatcher.matches();
 
         // BR-21 local Cookie presence check before overload shedding on purchase submit (0 remote cost).
         if (isPurchaseSubmit) {
@@ -125,20 +159,23 @@ public final class IngressOverloadFilter extends OncePerRequestFilter {
                 return;
             }
             if (backpressureCircuitOpen.get()) {
-                recordOverloadBusy();
-                writeStaticJson(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, STATIC_SYSTEM_BUSY_BYTES);
+                handleBackpressureSubmit(request, response, submitMatcher.group(1));
                 return;
             }
         }
 
         if (!tryAcquireToken()) {
-            recordOverloadBusy();
+            if (isPurchaseSubmit) {
+                recordOverloadBusy();
+            }
             writeStaticJson(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, STATIC_SYSTEM_BUSY_BYTES);
             return;
         }
 
         if (!totalConcurrency.tryAcquire()) {
-            recordOverloadBusy();
+            if (isPurchaseSubmit) {
+                recordOverloadBusy();
+            }
             writeStaticJson(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, STATIC_SYSTEM_BUSY_BYTES);
             return;
         }
@@ -158,6 +195,95 @@ public final class IngressOverloadFilter extends OncePerRequestFilter {
                 submitConcurrency.release();
             }
             totalConcurrency.release();
+        }
+    }
+
+    /**
+     * Under nominal load with dependency backpressure open, enforce BR-21 local parameter validation
+     * before returning {@code 503 SYSTEM_BUSY}, and record SKU-scoped local fault rejection evidence (T104, T105).
+     */
+    private void handleBackpressureSubmit(HttpServletRequest request, HttpServletResponse response, String rawCampaignId)
+            throws IOException {
+        long campaignId = parsePositiveLong(rawCampaignId);
+        if (campaignId <= 0) {
+            if (metricsPort != null) {
+                metricsPort.recordPurchaseRequest("rejected", "INVALID_PARAMETER");
+            }
+            writeStaticJson(response, HttpServletResponse.SC_BAD_REQUEST, STATIC_INVALID_PARAMETER_BYTES);
+            return;
+        }
+
+        String skuId = "";
+        byte[] rawBody = readBoundedBody(request);
+        if (rawBody.length > 0) {
+            String extracted = extractValidSkuId(rawBody);
+            if (extracted == null) {
+                if (metricsPort != null) {
+                    metricsPort.recordPurchaseRequest("rejected", "INVALID_PARAMETER");
+                }
+                writeStaticJson(response, HttpServletResponse.SC_BAD_REQUEST, STATIC_INVALID_PARAMETER_BYTES);
+                return;
+            }
+            skuId = extracted;
+        } else if (request.getContentType() != null && !request.getContentType().isBlank()) {
+            // Explicit content-type with empty payload violates required request body (BR-21).
+            if (metricsPort != null) {
+                metricsPort.recordPurchaseRequest("rejected", "INVALID_PARAMETER");
+            }
+            writeStaticJson(response, HttpServletResponse.SC_BAD_REQUEST, STATIC_INVALID_PARAMETER_BYTES);
+            return;
+        }
+
+        if (metricsPort != null) {
+            metricsPort.recordLocalFaultRejection(campaignId, skuId, Instant.now());
+            metricsPort.recordPurchaseRequest("rejected", "SYSTEM_BUSY");
+        }
+        writeStaticJson(response, HttpServletResponse.SC_SERVICE_UNAVAILABLE, STATIC_SYSTEM_BUSY_BYTES);
+    }
+
+    private static byte[] readBoundedBody(HttpServletRequest request) throws IOException {
+        InputStream in = request.getInputStream();
+        if (in == null) {
+            return new byte[0];
+        }
+        return in.readNBytes(MAX_BACKPRESSURE_BODY_BYTES);
+    }
+
+    private static String extractValidSkuId(byte[] rawBody) {
+        try {
+            JsonNode root = BODY_MAPPER.readTree(rawBody);
+            if (root == null || !root.isObject()) {
+                return null;
+            }
+            JsonNode skuNode = root.get("skuId");
+            if (skuNode == null || !skuNode.isTextual()) {
+                return null;
+            }
+            String skuId = skuNode.asText().trim();
+            if (skuId.isEmpty() || skuId.length() > 64) {
+                return null;
+            }
+            return skuId;
+        } catch (RuntimeException ex) {
+            return null;
+        }
+    }
+
+    private static long parsePositiveLong(String raw) {
+        if (raw == null || raw.isEmpty() || raw.length() > 19) {
+            return -1L;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+        }
+        try {
+            long value = Long.parseLong(raw);
+            return value > 0 ? value : -1L;
+        } catch (NumberFormatException ex) {
+            return -1L;
         }
     }
 

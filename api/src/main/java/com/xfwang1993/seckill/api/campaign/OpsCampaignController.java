@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
@@ -41,8 +42,11 @@ public final class OpsCampaignController {
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public OpsCampaignResponse create(@Valid @RequestBody OpsCampaignUpsertRequest body) {
-        var command = new CreateCampaignUseCase.Command(body.name(), body.startTime(), body.endTime(), body.skuSpecs());
+    public OpsCampaignResponse create(
+            @RequestHeader(name = "Idempotency-Key", required = false) String idempotencyKey,
+            @Valid @RequestBody OpsCampaignUpsertRequest body) {
+        var command = new CreateCampaignUseCase.Command(
+                body.name(), body.startTime(), body.endTime(), body.skuSpecs(), idempotencyKey);
         return OpsCampaignResponse.from(create.execute(command), clock.instant());
     }
 

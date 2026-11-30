@@ -22,5 +22,6 @@ esac
 exec "$java_cmd" -Xms10g -Xmx10g -XX:MetaspaceSize=256m -XX:MaxMetaspaceSize=512m \
     -XX:MaxDirectMemorySize=1536m -XX:ReservedCodeCacheSize=256m -XX:+AlwaysPreTouch \
     -XX:+UseStringDeduplication -Djdk.tracePinnedThreads=short \
+    -XX:+HeapDumpOnOutOfMemoryError "-XX:HeapDumpPath=$log_dir/heapdump.hprof" \
     "-Xlog:gc*,gc+stats=info:file=$log_dir/gc.log:time,uptime,level,tags:filecount=10,filesize=50m" \
     "${collector[@]}" -Dspring.profiles.active=integrations -jar "$jar_path" "$@"

@@ -41,9 +41,21 @@ public interface SeckillOrderRepository {
     boolean markPaymentSyncAbandoned(long orderId, Instant updatedAt);
 
     /**
-     * Atomic CAS {@code PENDING_PAYMENT -> PAID} setting {@code channel_deduct_status = 'PENDING'}.
+     * Atomic CAS {@code PENDING_PAYMENT -> PAID} setting {@code channel_deduct_status = 'PENDING'},
+     * recording {@code paid_at} as the first locally processed timestamp and {@code paid_event_time}
+     * as the upstream payment event timestamp (T100).
      */
-    boolean casTransitionToPaid(long orderId, String paymentId, Instant paidAt, BigDecimal paidAmount, Instant updatedAt);
+    boolean casTransitionToPaid(
+            long orderId,
+            String paymentId,
+            Instant paidAt,
+            Instant paidEventTime,
+            BigDecimal paidAmount,
+            Instant updatedAt);
+
+    default boolean casTransitionToPaid(long orderId, String paymentId, Instant paidAt, BigDecimal paidAmount, Instant updatedAt) {
+        return casTransitionToPaid(orderId, paymentId, paidAt, paidAt, paidAmount, updatedAt);
+    }
 
     /**
      * Atomic CAS {@code PENDING_PAYMENT -> CANCELED} setting {@code active_key = order_id} and {@code redis_synced = 0}.
@@ -68,22 +80,77 @@ public interface SeckillOrderRepository {
 
     List<SeckillOrder> findExpiredPendingOrders(Instant cutoff, Instant afterExpiry, long afterOrderId, int limit);
 
+    default long countExpiredPendingOrders(Instant cutoff) {
+        return findExpiredPendingOrders(cutoff, null, 0L, 10_000).size();
+    }
+
     List<SeckillOrder> findPendingPaymentCreateForCompensate(Instant updatedBefore, int limit);
+
+    default List<SeckillOrder> findPendingPaymentCreateForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return afterUpdatedAt == null ? findPendingPaymentCreateForCompensate(updatedBefore, limit) : List.of();
+    }
+
+    default long countPendingPaymentCreateForCompensate(Instant updatedBefore) {
+        return findPendingPaymentCreateForCompensate(updatedBefore, 10_000).size();
+    }
 
     List<SeckillOrder> findPendingChannelDeductForCompensate(Instant updatedBefore, int limit);
 
+    default List<SeckillOrder> findPendingChannelDeductForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return afterUpdatedAt == null ? findPendingChannelDeductForCompensate(updatedBefore, limit) : List.of();
+    }
+
+    default long countPendingChannelDeductForCompensate(Instant updatedBefore) {
+        return findPendingChannelDeductForCompensate(updatedBefore, 10_000).size();
+    }
+
     List<SeckillOrder> findUnsyncedCanceledForCompensate(Instant updatedBefore, int limit);
+
+    default List<SeckillOrder> findUnsyncedCanceledForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
+        return afterUpdatedAt == null ? findUnsyncedCanceledForCompensate(updatedBefore, limit) : List.of();
+    }
+
+    default long countUnsyncedCanceledForCompensate(Instant updatedBefore) {
+        return findUnsyncedCanceledForCompensate(updatedBefore, 10_000).size();
+    }
 
     List<SeckillOrder> findCanceledWithPaymentBetween(Instant from, Instant to, int limit);
 
+    default List<SeckillOrder> findCanceledWithPaymentBetween(
+            Instant from, Instant to, Instant afterCanceledAt, long afterOrderId, int limit) {
+        return afterCanceledAt == null ? findCanceledWithPaymentBetween(from, to, limit) : List.of();
+    }
+
     List<SeckillOrder> findPaidWithNoneChannelDeduct(int limit);
+
+    default List<SeckillOrder> findPaidWithNoneChannelDeduct(long afterOrderId, int limit) {
+        return afterOrderId == 0L ? findPaidWithNoneChannelDeduct(limit) : List.of();
+    }
 
     /** Local side of a payment ledger reconciliation, optionally scoped to one campaign. */
     List<SeckillOrder> findPaidBetween(Long campaignId, Instant start, Instant end);
 
+    default List<SeckillOrder> findPaidBetween(
+            Long campaignId, Instant start, Instant end, Instant afterPaidAt, long afterOrderId, int limit) {
+        return afterPaidAt == null ? findPaidBetween(campaignId, start, end) : List.of();
+    }
+
     List<SeckillOrder> findByCampaignId(long campaignId);
 
     List<SeckillOrder> findByCampaignAndSku(long campaignId, String skuId);
+
+    /**
+     * Returns all active orders ({@code active_key = 0}, i.e., {@code PENDING_PAYMENT} or {@code PAID})
+     * for one campaign SKU (at most 100 rows per BR-5), used for Redis cold recovery and sold-out dedup fallback.
+     */
+    default List<SeckillOrder> findActiveByCampaignAndSku(long campaignId, String skuId) {
+        return findByCampaignAndSku(campaignId, skuId).stream()
+                .filter(SeckillOrder::isActive)
+                .toList();
+    }
 
     long countByCampaignSkuAndStatus(long campaignId, String skuId, OrderStatus status);
 

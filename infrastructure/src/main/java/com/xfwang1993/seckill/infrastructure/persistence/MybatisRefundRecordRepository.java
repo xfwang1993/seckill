@@ -45,8 +45,32 @@ public final class MybatisRefundRecordRepository implements RefundRecordReposito
     }
 
     @Override
+    public List<RefundRecord> findRefundingDue(Instant now, Instant afterNextRetryAt, long afterRefundId, int limit) {
+        return mapper.selectRefundingDuePaged(now, afterNextRetryAt, afterRefundId, limit)
+                .stream().map(MybatisRefundRecordRepository::toDomain).toList();
+    }
+
+    @Override
+    public long countRefundingDue(Instant now) {
+        return mapper.countRefundingDue(now);
+    }
+
+    @Override
     public List<RefundRecord> findRefundingOlderThan(Instant createdBefore, int limit) {
         return mapper.selectRefundingOlderThan(createdBefore, limit).stream().map(MybatisRefundRecordRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<RefundRecord> findRefundingOlderThan(
+            Instant createdBefore, Instant afterCreatedAt, long afterRefundId, int limit) {
+        return mapper.selectRefundingOlderThanPaged(createdBefore, afterCreatedAt, afterRefundId, limit)
+                .stream().map(MybatisRefundRecordRepository::toDomain).toList();
+    }
+
+    @Override
+    public List<RefundRecord> findFailedRefunds(long afterRefundId, int limit) {
+        return mapper.selectFailedRefundsPaged(afterRefundId, limit)
+                .stream().map(MybatisRefundRecordRepository::toDomain).toList();
     }
 
     @Override
@@ -55,8 +79,13 @@ public final class MybatisRefundRecordRepository implements RefundRecordReposito
     }
 
     @Override
+    public boolean casUpdateClaimed(RefundRecord updated, long expectedLeaseVersion) {
+        return mapper.casUpdateClaimedRefund(toPo(updated), expectedLeaseVersion) == 1;
+    }
+
+    @Override
     public void update(RefundRecord updated) {
-        mapper.updateById(toPo(updated));
+        mapper.updateRefundExplicit(toPo(updated));
     }
 
     private static SeckillPos.RefundRecordPo toPo(RefundRecord r) {
@@ -65,10 +94,13 @@ public final class MybatisRefundRecordRepository implements RefundRecordReposito
         po.orderId = r.orderId();
         po.paymentId = r.paymentId();
         po.reason = r.reason().name();
+        po.paidAmount = r.paidAmount();
+        po.paidEventTime = r.paidEventTime();
         po.status = r.status().name();
         po.externalRefundId = r.externalRefundId();
         po.failReason = r.failReason();
         po.retryCount = r.retryCount();
+        po.leaseVersion = r.leaseVersion();
         po.nextRetryAt = r.nextRetryAt();
         po.createdAt = r.createdAt();
         po.updatedAt = r.updatedAt();
@@ -78,9 +110,11 @@ public final class MybatisRefundRecordRepository implements RefundRecordReposito
     private static RefundRecord toDomain(SeckillPos.RefundRecordPo po) {
         return new RefundRecord(
                 po.refundId, po.orderId, po.paymentId,
-                RefundReason.valueOf(po.reason), RefundStatus.valueOf(po.status),
+                RefundReason.valueOf(po.reason), po.paidAmount, po.paidEventTime,
+                RefundStatus.valueOf(po.status),
                 po.externalRefundId, po.failReason,
                 po.retryCount == null ? 0 : po.retryCount,
+                po.leaseVersion == null ? 0L : po.leaseVersion,
                 po.nextRetryAt, po.createdAt, po.updatedAt
         );
     }

@@ -8,6 +8,8 @@ import net.javacrumbs.shedlock.provider.jdbctemplate.JdbcTemplateLockProvider;
 import net.javacrumbs.shedlock.provider.redis.spring.RedisLockProvider;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -23,6 +25,8 @@ import java.util.function.Supplier;
  *   for pure-DB schedulers if strict isolation from extended Redis outages is required.
  */
 public final class RedisLockConfiguration {
+
+    private static final Logger log = LoggerFactory.getLogger(RedisLockConfiguration.class);
 
     private RedisLockConfiguration() {
     }
@@ -49,8 +53,12 @@ public final class RedisLockConfiguration {
                 try {
                     return action.get();
                 } finally {
-                    if (lock.isHeldByCurrentThread()) {
-                        lock.unlock();
+                    try {
+                        if (lock.isHeldByCurrentThread()) {
+                            lock.unlock();
+                        }
+                    } catch (RuntimeException ex) {
+                        log.warn("event=campaign_lock_unlock_failed campaignId={} lockKey={}", campaignId, lockKey, ex);
                     }
                 }
             }

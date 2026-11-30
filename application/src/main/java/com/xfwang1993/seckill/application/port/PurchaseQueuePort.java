@@ -18,8 +18,31 @@ public interface PurchaseQueuePort {
     }
 
     /**
+     * Typed send failure distinguishing definite client-side non-delivery ({@code ambiguous=false})
+     * from uncertain broker acknowledgment ({@code ambiguous=true}, e.g., timeout / network reset).
+     */
+    final class PublishException extends RuntimeException {
+        private final boolean ambiguous;
+
+        public PublishException(boolean ambiguous, String message, Throwable cause) {
+            super(message, cause);
+            this.ambiguous = ambiguous;
+        }
+
+        public PublishException(boolean ambiguous, String message) {
+            super(message);
+            this.ambiguous = ambiguous;
+        }
+
+        public boolean isAmbiguous() {
+            return ambiguous;
+        }
+    }
+
+    /**
      * Publishes winning order creation event with broker acknowledgment.
-     * Throws runtime exception on failure so caller immediately rolls back Redis pre-deduction.
+     * Throws {@link PublishException} (or runtime exception) on failure; callers must fence ambiguous deliveries
+     * before rolling back Redis pre-deduction (T092).
      */
     void publishOrderCreateSync(OrderCreateMessage message);
 }

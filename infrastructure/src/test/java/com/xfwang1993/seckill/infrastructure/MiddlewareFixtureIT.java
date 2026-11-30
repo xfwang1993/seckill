@@ -3,6 +3,7 @@ package com.xfwang1993.seckill.infrastructure;
 import com.alibaba.druid.pool.DruidDataSource;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.spring.MybatisSqlSessionFactoryBean;
+import com.xfwang1993.seckill.application.campaign.QueryCampaignInventoryUseCase;
 import com.xfwang1993.seckill.application.order.CancelOrderUseCase;
 import com.xfwang1993.seckill.application.order.DeductChannelInventoryUseCase;
 import com.xfwang1993.seckill.application.order.ExecuteRefundUseCase;
@@ -11,6 +12,7 @@ import com.xfwang1993.seckill.application.order.HandlePaymentNotificationUseCase
 import com.xfwang1993.seckill.application.order.VerifyTimeoutOrdersUseCase;
 import com.xfwang1993.seckill.application.port.PurchaseQueuePort;
 import com.xfwang1993.seckill.application.purchase.ProcessOrderCreationUseCase;
+import com.xfwang1993.seckill.application.purchase.QueryPurchaseResultUseCase;
 import com.xfwang1993.seckill.application.purchase.SubmitPurchaseUseCase;
 import com.xfwang1993.seckill.application.reconciliation.CompensateOrderAsyncUseCase;
 import com.xfwang1993.seckill.domain.campaign.Campaign;
@@ -56,11 +58,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Queue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.IntConsumer;
 
@@ -75,9 +79,10 @@ public abstract class MiddlewareFixtureIT {
     protected final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     protected final StandalonePaymentAdapter payment = new StandalonePaymentAdapter(clock);
     protected final StandaloneInventoryAdapter inventory = new StandaloneInventoryAdapter();
-    protected final Queue<PurchaseQueuePort.OrderCreateMessage> messages = new ConcurrentLinkedQueue<>();
+    protected final BlockingQueue<PurchaseQueuePort.OrderCreateMessage> messages = new LinkedBlockingQueue<>();
     protected final Queue<Long> deductions = new ConcurrentLinkedQueue<>();
-    protected final MybatisCampaignRepository campaigns = new MybatisCampaignRepository(Store.sql.getMapper(CampaignMapper.class));
+    protected final SignedTicketCodec ticketCodec = new SignedTicketCodec("integration-test-secret");
+    protected final MybatisCampaignRepository campaigns = new MybatisCampaignRepository(Store.sql.getMapper(CampaignMapper.class), clock);
     protected final MybatisSeckillOrderRepository orders = new MybatisSeckillOrderRepository(Store.sql.getMapper(SeckillOrderMapper.class));
     protected final MybatisAuditEventRepository audits = new MybatisAuditEventRepository(Store.sql.getMapper(AuxiliaryTableMapper.class));
     protected final MicrometerPurchaseMetricsAdapter metrics = new MicrometerPurchaseMetricsAdapter(registry, audits, ids);
@@ -94,8 +99,10 @@ public abstract class MiddlewareFixtureIT {
     protected final StandaloneOrderAndQuotaAdapter events = new StandaloneOrderAndQuotaAdapter(clock, audits);
     protected final ProcessOrderCreationUseCase create = new ProcessOrderCreationUseCase(campaigns, orders, audits,
             payment, quota, limiter, tickets, events, tx, metrics, ids, clock);
-    protected final SubmitPurchaseUseCase submit = new SubmitPurchaseUseCase(campaigns, orders, cache, limiter, quota,
-            tickets, messages::add, metrics, new SignedTicketCodec("integration-test-secret"), ids, clock);
+    protected final SubmitPurchaseUseCase submit = new SubmitPurchaseUseCase(campaigns, orders, audits, cache, limiter, quota,
+            tickets, messages::add, tx, metrics, ticketCodec, ids, clock);
+    protected final QueryPurchaseResultUseCase queryTicket = new QueryPurchaseResultUseCase(ticketCodec, tickets, orders, audits, clock);
+    protected final QueryCampaignInventoryUseCase queryInventory = new QueryCampaignInventoryUseCase(campaigns);
     protected final CancelOrderUseCase cancel = new CancelOrderUseCase(orders, campaigns, audits, quota, limiter,
             cache, events, tx, ids, clock);
     protected final ExecuteRefundUseCase refund = new ExecuteRefundUseCase(refunds, orders, audits, payment, events, tx, metrics, ids, clock);

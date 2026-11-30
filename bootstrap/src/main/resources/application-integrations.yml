@@ -1,3 +1,8 @@
+management:
+  server:
+    # T135: Isolate /actuator/prometheus & management probes from public C-end port 8080.
+    port: ${SECKILL_MANAGEMENT_PORT:8081}
+
 spring:
   datasource:
     type: com.alibaba.druid.pool.DruidDataSource
@@ -48,9 +53,24 @@ seckill:
     hmac-secret: ${SECKILL_PAYMENT_CALLBACK_SECRET}
   ops:
     auth-token: ${SECKILL_OPS_TOKEN}
+  datasource:
+    read-replica:
+      url: ${SECKILL_MYSQL_REPLICA_URL:}
+      username: ${SECKILL_MYSQL_REPLICA_USERNAME:}
+      password: ${SECKILL_MYSQL_REPLICA_PASSWORD:}
+      fallback-enabled: ${SECKILL_MYSQL_REPLICA_FALLBACK_ENABLED:false}
   scheduler:
     enabled: true
     shedlock-provider: ${SECKILL_SHEDLOCK_PROVIDER:redis}
+  redis:
+    lettuce:
+      io-threads: ${SECKILL_LETTUCE_IO_THREADS:4}
+    circuit-breaker:
+      failure-rate-threshold: 50
+      sliding-window-size: 20
+      minimum-number-of-calls: 10
+      wait-open-seconds: 5
+      half-open-calls: 5
   rocketmq:
     endpoints: ${SECKILL_ROCKETMQ_ENDPOINTS:127.0.0.1:8081}
     send-timeout-millis: 300
@@ -61,11 +81,18 @@ seckill:
     redis-sync-topic: seckill-redis-sync
     audit-event-topic: seckill-audit-event
   grpc:
+    keep-alive-seconds: 30
     auth:
       target: ${SECKILL_AUTH_GRPC_TARGET:127.0.0.1:9091}
       channels: 4
       deadline-millis: 50
       bulkhead-max-concurrent: 500
+      circuit-breaker:
+        failure-rate-threshold: 50
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        wait-open-seconds: 5
+        half-open-calls: 5
     inventory:
       target: ${SECKILL_INVENTORY_GRPC_TARGET:127.0.0.1:9092}
       channels: 2
@@ -73,6 +100,13 @@ seckill:
       deduct-deadline-millis: 1000
       ledger-deadline-millis: 3000
       bulkhead-max-concurrent: 200
+      reconcile-bulkhead-max-concurrent: 4
+      circuit-breaker:
+        failure-rate-threshold: 50
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        wait-open-seconds: 10
+        half-open-calls: 5
     payment:
       target: ${SECKILL_PAYMENT_GRPC_TARGET:127.0.0.1:9093}
       channels: 2
@@ -81,6 +115,13 @@ seckill:
       refund-deadline-millis: 1500
       reconcile-deadline-millis: 3000
       bulkhead-max-concurrent: 200
+      reconcile-bulkhead-max-concurrent: 4
+      circuit-breaker:
+        failure-rate-threshold: 50
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        wait-open-seconds: 10
+        half-open-calls: 5
   nacos:
     server-addr: ${SECKILL_NACOS_ADDR:127.0.0.1:8848}
     namespace: ${SECKILL_NACOS_NAMESPACE:public}

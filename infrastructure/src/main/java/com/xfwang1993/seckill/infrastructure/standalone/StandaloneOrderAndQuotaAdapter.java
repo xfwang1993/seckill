@@ -52,6 +52,10 @@ public final class StandaloneOrderAndQuotaAdapter implements
 
     private static final int RATE_LIMIT_MAX = 5;
     private static final long RATE_LIMIT_WINDOW_MS = 1000L;
+    private static final Duration INFLIGHT_HOLD_TTL = Duration.ofSeconds(30);
+    private static final Duration QUEUED_HOLD_TTL = Duration.ofSeconds(180);
+    private static final Duration MIN_PENDING_PAYMENT_TTL = Duration.ofMinutes(60);
+    private static final Duration PENDING_PAYMENT_GRACE = Duration.ofMinutes(30);
 
     private record TimedValue(String value, Instant expiresAt) {
         boolean isExpired(Instant now) {
@@ -198,8 +202,15 @@ public final class StandaloneOrderAndQuotaAdapter implements
     public boolean markPaymentCreated(long orderId, String paymentId, Instant paymentCreatedAt, Instant payExpireTime, Instant updatedAt) {
         return locked(() -> {
             SeckillOrder cur = ordersById.get(orderId);
-            if (cur == null || cur.status() != OrderStatus.PENDING_PAYMENT || cur.paymentId() != null
-                    || !paymentCreatedAt.isBefore(cur.payExpireTime())) {
+            if (cur == null || cur.paymentCreatedAt() != null) {
+                return false;
+            }
+            boolean canSetPending = cur.status() == OrderStatus.PENDING_PAYMENT
+                    && cur.paymentId() == null
+                    && paymentCreatedAt.isBefore(cur.payExpireTime());
+            boolean canBackfillPaid = cur.status() == OrderStatus.PAID
+                    && paymentId.equals(cur.paymentId());
+            if (!canSetPending && !canBackfillPaid) {
                 return false;
             }
             StandaloneTransactionAdapter.put(ordersById, orderId, cur.withPaymentCreated(paymentId, paymentCreatedAt, updatedAt));
@@ -231,7 +242,7 @@ public final class StandaloneOrderAndQuotaAdapter implements
                     cur.orderId(), cur.ticketId(), cur.userId(), cur.campaignId(), cur.skuId(),
                     cur.quantity(), cur.activityPrice(), cur.status(), cur.activeKey(),
                     cur.paymentId(), cur.paymentCreatedAt(), cur.payExpireTime(),
-                    cur.paidAt(), cur.paidAmount(), cur.cancelReason(), cur.canceledAt(),
+                    cur.paidAt(), cur.paidEventTime(), cur.paidAmount(), cur.cancelReason(), cur.canceledAt(),
                     cur.refundStatus(), PaymentSyncState.ABANDONED, cur.paymentRpcAmbiguous(),
                     cur.channelDeductStatus(), cur.redisSynced(), cur.version() + 1, cur.createdAt(), updatedAt
             ));
@@ -240,13 +251,19 @@ public final class StandaloneOrderAndQuotaAdapter implements
     }
 
     @Override
-    public boolean casTransitionToPaid(long orderId, String paymentId, Instant paidAt, BigDecimal paidAmount, Instant updatedAt) {
+    public boolean casTransitionToPaid(
+            long orderId,
+            String paymentId,
+            Instant paidAt,
+            Instant paidEventTime,
+            BigDecimal paidAmount,
+            Instant updatedAt) {
         return locked(() -> {
             SeckillOrder cur = ordersById.get(orderId);
             if (cur == null || cur.status() != OrderStatus.PENDING_PAYMENT) {
                 return false;
             }
-            StandaloneTransactionAdapter.put(ordersById, orderId, cur.withPaid(paymentId, paidAt, paidAmount, updatedAt));
+            StandaloneTransactionAdapter.put(ordersById, orderId, cur.withPaid(paymentId, paidAt, paidEventTime, paidAmount, updatedAt));
             return true;
         });
     }
@@ -354,42 +371,113 @@ public final class StandaloneOrderAndQuotaAdapter implements
     }
 
     @Override
+    public long countExpiredPendingOrders(Instant cutoff) {
+        return locked(() -> ordersById.values().stream()
+                .filter(o -> o.status() == OrderStatus.PENDING_PAYMENT && !o.payExpireTime().isAfter(cutoff))
+                .count());
+    }
+
+    @Override
     public List<SeckillOrder> findPendingPaymentCreateForCompensate(Instant updatedBefore, int limit) {
+        return findPendingPaymentCreateForCompensate(updatedBefore, null, 0L, limit);
+    }
+
+    @Override
+    public List<SeckillOrder> findPendingPaymentCreateForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
         return locked(() -> ordersById.values().stream()
                 .filter(o -> o.paymentSyncState() == PaymentSyncState.PENDING && !o.updatedAt().isAfter(updatedBefore))
+                .filter(o -> afterUpdatedAt == null || o.updatedAt().isAfter(afterUpdatedAt)
+                        || (o.updatedAt().equals(afterUpdatedAt) && o.orderId() > afterOrderId))
+                .sorted(Comparator.comparing(SeckillOrder::updatedAt).thenComparingLong(SeckillOrder::orderId))
                 .limit(limit)
                 .toList());
+    }
+
+    @Override
+    public long countPendingPaymentCreateForCompensate(Instant updatedBefore) {
+        return locked(() -> ordersById.values().stream()
+                .filter(o -> o.paymentSyncState() == PaymentSyncState.PENDING && !o.updatedAt().isAfter(updatedBefore))
+                .count());
     }
 
     @Override
     public List<SeckillOrder> findPendingChannelDeductForCompensate(Instant updatedBefore, int limit) {
+        return findPendingChannelDeductForCompensate(updatedBefore, null, 0L, limit);
+    }
+
+    @Override
+    public List<SeckillOrder> findPendingChannelDeductForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
         return locked(() -> ordersById.values().stream()
                 .filter(o -> o.channelDeductStatus() == ChannelDeductStatus.PENDING && !o.updatedAt().isAfter(updatedBefore))
+                .filter(o -> afterUpdatedAt == null || o.updatedAt().isAfter(afterUpdatedAt)
+                        || (o.updatedAt().equals(afterUpdatedAt) && o.orderId() > afterOrderId))
+                .sorted(Comparator.comparing(SeckillOrder::updatedAt).thenComparingLong(SeckillOrder::orderId))
                 .limit(limit)
                 .toList());
+    }
+
+    @Override
+    public long countPendingChannelDeductForCompensate(Instant updatedBefore) {
+        return locked(() -> ordersById.values().stream()
+                .filter(o -> o.channelDeductStatus() == ChannelDeductStatus.PENDING && !o.updatedAt().isAfter(updatedBefore))
+                .count());
     }
 
     @Override
     public List<SeckillOrder> findUnsyncedCanceledForCompensate(Instant updatedBefore, int limit) {
+        return findUnsyncedCanceledForCompensate(updatedBefore, null, 0L, limit);
+    }
+
+    @Override
+    public List<SeckillOrder> findUnsyncedCanceledForCompensate(
+            Instant updatedBefore, Instant afterUpdatedAt, long afterOrderId, int limit) {
         return locked(() -> ordersById.values().stream()
                 .filter(o -> o.status() == OrderStatus.CANCELED && !o.redisSynced() && !o.updatedAt().isAfter(updatedBefore))
+                .filter(o -> afterUpdatedAt == null || o.updatedAt().isAfter(afterUpdatedAt)
+                        || (o.updatedAt().equals(afterUpdatedAt) && o.orderId() > afterOrderId))
+                .sorted(Comparator.comparing(SeckillOrder::updatedAt).thenComparingLong(SeckillOrder::orderId))
                 .limit(limit)
                 .toList());
     }
 
     @Override
+    public long countUnsyncedCanceledForCompensate(Instant updatedBefore) {
+        return locked(() -> ordersById.values().stream()
+                .filter(o -> o.status() == OrderStatus.CANCELED && !o.redisSynced() && !o.updatedAt().isAfter(updatedBefore))
+                .count());
+    }
+
+    @Override
     public List<SeckillOrder> findCanceledWithPaymentBetween(Instant from, Instant to, int limit) {
+        return findCanceledWithPaymentBetween(from, to, null, 0L, limit);
+    }
+
+    @Override
+    public List<SeckillOrder> findCanceledWithPaymentBetween(
+            Instant from, Instant to, Instant afterCanceledAt, long afterOrderId, int limit) {
         return locked(() -> ordersById.values().stream()
                 .filter(o -> o.status() == OrderStatus.CANCELED && o.paymentId() != null
                         && o.canceledAt() != null && !o.canceledAt().isBefore(from) && !o.canceledAt().isAfter(to))
+                .filter(o -> afterCanceledAt == null || o.canceledAt().isAfter(afterCanceledAt)
+                        || (o.canceledAt().equals(afterCanceledAt) && o.orderId() > afterOrderId))
+                .sorted(Comparator.comparing(SeckillOrder::canceledAt).thenComparingLong(SeckillOrder::orderId))
                 .limit(limit)
                 .toList());
     }
 
     @Override
     public List<SeckillOrder> findPaidWithNoneChannelDeduct(int limit) {
+        return findPaidWithNoneChannelDeduct(0L, limit);
+    }
+
+    @Override
+    public List<SeckillOrder> findPaidWithNoneChannelDeduct(long afterOrderId, int limit) {
         return locked(() -> ordersById.values().stream()
-                .filter(o -> o.status() == OrderStatus.PAID && o.channelDeductStatus() == ChannelDeductStatus.NONE)
+                .filter(o -> o.status() == OrderStatus.PAID && o.channelDeductStatus() == ChannelDeductStatus.NONE
+                        && o.orderId() > afterOrderId)
+                .sorted(Comparator.comparingLong(SeckillOrder::orderId))
                 .limit(limit)
                 .toList());
     }
@@ -398,7 +486,21 @@ public final class StandaloneOrderAndQuotaAdapter implements
     public List<SeckillOrder> findPaidBetween(Long campaignId, Instant start, Instant end) {
         return locked(() -> ordersById.values().stream()
                 .filter(o -> o.status() == OrderStatus.PAID && (campaignId == null || o.campaignId() == campaignId))
-                .filter(o -> !o.paidAt().isBefore(start) && !o.paidAt().isAfter(end))
+                .filter(o -> o.paidAt() != null && !o.paidAt().isBefore(start) && !o.paidAt().isAfter(end))
+                .sorted(Comparator.comparing(SeckillOrder::paidAt).thenComparingLong(SeckillOrder::orderId))
+                .toList());
+    }
+
+    @Override
+    public List<SeckillOrder> findPaidBetween(
+            Long campaignId, Instant start, Instant end, Instant afterPaidAt, long afterOrderId, int limit) {
+        return locked(() -> ordersById.values().stream()
+                .filter(o -> o.status() == OrderStatus.PAID && (campaignId == null || o.campaignId() == campaignId))
+                .filter(o -> o.paidAt() != null && !o.paidAt().isBefore(start) && !o.paidAt().isAfter(end))
+                .filter(o -> afterPaidAt == null || o.paidAt().isAfter(afterPaidAt)
+                        || (o.paidAt().equals(afterPaidAt) && o.orderId() > afterOrderId))
+                .sorted(Comparator.comparing(SeckillOrder::paidAt).thenComparingLong(SeckillOrder::orderId))
+                .limit(limit)
                 .toList());
     }
 
@@ -435,11 +537,11 @@ public final class StandaloneOrderAndQuotaAdapter implements
         ensureRedisAvailable();
         Object lock = userLocks.computeIfAbsent(key.userId(), u -> new Object());
         synchronized (lock) {
-            long nowMs = now.toEpochMilli();
+            // T115: single authoritative clock for the sliding window, tolerating skewed/reordered caller clocks.
+            Instant authoritativeNow = clock.instant();
+            long nowMs = authoritativeNow.toEpochMilli();
             Deque<Long> window = rateLimitWindows.computeIfAbsent(key.userId(), u -> new ArrayDeque<>());
-            while (!window.isEmpty() && window.peekFirst() <= nowMs - RATE_LIMIT_WINDOW_MS) {
-                window.pollFirst();
-            }
+            window.removeIf(ts -> ts <= nowMs - RATE_LIMIT_WINDOW_MS);
             if (window.size() >= RATE_LIMIT_MAX) {
                 return new CheckResult(Outcome.RATE_LIMITED, "");
             }
@@ -447,14 +549,52 @@ public final class StandaloneOrderAndQuotaAdapter implements
 
             String bkKey = key.redisBusinessKey();
             TimedValue existing = businessKeys.get(bkKey);
-            if (existing != null && !existing.isExpired(now)) {
+            if (existing != null && !existing.isExpired(authoritativeNow)) {
                 return new CheckResult(Outcome.DUPLICATE, existing.value());
             }
             if (holdFlag) {
-                businessKeys.put(bkKey, new TimedValue("QUEUED:" + candidateTicketId, now.plusSeconds(180)));
+                businessKeys.put(bkKey, new TimedValue("INFLIGHT:" + candidateTicketId, authoritativeNow.plus(INFLIGHT_HOLD_TTL)));
                 return new CheckResult(Outcome.ACQUIRED, "");
             }
             return new CheckResult(Outcome.PASSED_NO_HOLD, "");
+        }
+    }
+
+    @Override
+    public CheckResult acquireInFlightHold(BusinessKey key, long candidateTicketId, Instant now) {
+        ensureRedisAvailable();
+        Object lock = userLocks.computeIfAbsent(key.userId(), u -> new Object());
+        synchronized (lock) {
+            Instant authoritativeNow = clock.instant();
+            String bkKey = key.redisBusinessKey();
+            TimedValue existing = businessKeys.get(bkKey);
+            if (existing != null && !existing.isExpired(authoritativeNow)) {
+                return new CheckResult(Outcome.DUPLICATE, existing.value());
+            }
+            businessKeys.put(bkKey, new TimedValue("INFLIGHT:" + candidateTicketId, authoritativeNow.plus(INFLIGHT_HOLD_TTL)));
+            return new CheckResult(Outcome.ACQUIRED, "");
+        }
+    }
+
+    @Override
+    public boolean commitQueuedHold(BusinessKey key, long ticketId) {
+        ensureRedisAvailable();
+        synchronized (userLocks.computeIfAbsent(key.userId(), u -> new Object())) {
+            Instant authoritativeNow = clock.instant();
+            String bkKey = key.redisBusinessKey();
+            TimedValue cur = businessKeys.get(bkKey);
+            if (cur == null || cur.isExpired(authoritativeNow)) {
+                return false;
+            }
+            String[] parts = cur.value().split(":", 3);
+            if (parts.length < 2 || !Long.toString(ticketId).equals(parts[1])) {
+                return false;
+            }
+            if (!"INFLIGHT".equals(parts[0])) {
+                return true;
+            }
+            businessKeys.put(bkKey, new TimedValue("QUEUED:" + ticketId, authoritativeNow.plus(QUEUED_HOLD_TTL)));
+            return true;
         }
     }
 
@@ -465,7 +605,7 @@ public final class StandaloneOrderAndQuotaAdapter implements
         synchronized (lock) {
             String bkKey = key.redisBusinessKey();
             TimedValue cur = businessKeys.get(bkKey);
-            if (cur != null && ("QUEUED:" + ticketId).equals(cur.value())) {
+            if (cur != null && (("QUEUED:" + ticketId).equals(cur.value()) || ("INFLIGHT:" + ticketId).equals(cur.value()))) {
                 businessKeys.remove(bkKey);
             }
         }
@@ -476,8 +616,10 @@ public final class StandaloneOrderAndQuotaAdapter implements
         ensureRedisAvailable();
         synchronized (userLocks.computeIfAbsent(key.userId(), u -> new Object())) {
             TimedValue current = businessKeys.get(key.redisBusinessKey());
-            if (current != null && current.value().equals("QUEUED:" + duplicateTicketId)) {
-                businessKeys.put(key.redisBusinessKey(), new TimedValue("QUEUED:" + originalTicketId, current.expiresAt()));
+            if (current != null && (current.value().equals("QUEUED:" + duplicateTicketId)
+                    || current.value().equals("INFLIGHT:" + duplicateTicketId))) {
+                businessKeys.put(key.redisBusinessKey(), new TimedValue("QUEUED:" + originalTicketId,
+                        clock.instant().plus(QUEUED_HOLD_TTL)));
             }
         }
     }
@@ -486,7 +628,23 @@ public final class StandaloneOrderAndQuotaAdapter implements
     public void markPendingPayment(BusinessKey key, long ticketId, long orderId, String paymentId) {
         ensureRedisAvailable();
         String val = "PENDING_PAYMENT:" + ticketId + ":" + orderId + ":" + (paymentId == null ? "" : paymentId);
-        updateBusinessKey(key, ticketId, false, new TimedValue(val, clock.instant().plus(Duration.ofMinutes(30))));
+        updateBusinessKey(key, ticketId, false, true, new TimedValue(val, clock.instant().plus(MIN_PENDING_PAYMENT_TTL)));
+    }
+
+    @Override
+    public void markPendingPayment(BusinessKey key, long ticketId, long orderId, String paymentId,
+                                   Instant payExpireTime, Instant now) {
+        ensureRedisAvailable();
+        Instant baseNow = now != null ? now : clock.instant();
+        Duration ttl = MIN_PENDING_PAYMENT_TTL;
+        if (payExpireTime != null) {
+            Duration untilGrace = Duration.between(baseNow, payExpireTime.plus(PENDING_PAYMENT_GRACE));
+            if (untilGrace.compareTo(ttl) > 0) {
+                ttl = untilGrace;
+            }
+        }
+        String val = "PENDING_PAYMENT:" + ticketId + ":" + orderId + ":" + (paymentId == null ? "" : paymentId);
+        updateBusinessKey(key, ticketId, false, true, new TimedValue(val, baseNow.plus(ttl)));
     }
 
     @Override
@@ -497,25 +655,27 @@ public final class StandaloneOrderAndQuotaAdapter implements
         Duration untilPostEnd = Duration.between(now, campaignEndTime.plus(Duration.ofHours(24)));
         Duration ttl = untilPostEnd.compareTo(minSevenDays) > 0 ? untilPostEnd : minSevenDays;
         String val = "PAID:" + ticketId + ":" + orderId + ":" + (paymentId == null ? "" : paymentId);
-        updateBusinessKey(key, ticketId, true, new TimedValue(val, now.plus(ttl)));
+        updateBusinessKey(key, ticketId, true, true, new TimedValue(val, now.plus(ttl)));
     }
 
     @Override
     public void deleteBusinessKey(BusinessKey key, long ticketId) {
         ensureRedisAvailable();
-        updateBusinessKey(key, ticketId, false, null);
+        updateBusinessKey(key, ticketId, false, false, null);
     }
 
-    private void updateBusinessKey(BusinessKey key, long ticketId, boolean paid, TimedValue replacement) {
+    private void updateBusinessKey(BusinessKey key, long ticketId, boolean paid, boolean createIfAbsent, TimedValue replacement) {
         synchronized (userLocks.computeIfAbsent(key.userId(), u -> new Object())) {
             String redisKey = key.redisBusinessKey();
             TimedValue current = businessKeys.get(redisKey);
             if (current == null || current.isExpired(clock.instant())) {
-                if (paid) businessKeys.put(redisKey, replacement);
+                if (createIfAbsent && replacement != null) {
+                    businessKeys.put(redisKey, replacement);
+                }
                 return;
             }
             String[] parts = current.value().split(":", 3);
-            if (!Long.toString(ticketId).equals(parts[1]) || ("PAID".equals(parts[0]) && !paid)) {
+            if (parts.length < 2 || !Long.toString(ticketId).equals(parts[1]) || ("PAID".equals(parts[0]) && !paid)) {
                 return;
             }
             if (replacement == null) {
@@ -565,7 +725,11 @@ public final class StandaloneOrderAndQuotaAdapter implements
             if (map == null || map.remove(ticketId) == null) {
                 return -1L;
             }
-            int next = redisStocks.getOrDefault(sk, 0) + 1;
+            Integer cur = redisStocks.get(sk);
+            if (cur == null) {
+                return 0L;
+            }
+            int next = cur + 1;
             redisStocks.put(sk, next);
             return next;
         }
@@ -579,9 +743,13 @@ public final class StandaloneOrderAndQuotaAdapter implements
         synchronized (lock) {
             Set<Long> set = restoredOrderIds.computeIfAbsent(sk, k -> ConcurrentHashMap.newKeySet());
             if (!set.add(orderId)) {
-                return new RestoreResult(false, redisStocks.getOrDefault(sk, 0));
+                Integer cur = redisStocks.get(sk);
+                return new RestoreResult(false, cur == null ? -1 : cur);
             }
-            int cur = redisStocks.getOrDefault(sk, 0);
+            Integer cur = redisStocks.get(sk);
+            if (cur == null) {
+                return new RestoreResult(true, -1);
+            }
             int next = Math.min(totalStock, cur + 1);
             redisStocks.put(sk, next);
             return new RestoreResult(true, next);
@@ -647,18 +815,56 @@ public final class StandaloneOrderAndQuotaAdapter implements
         return map == null ? 0 : map.size();
     }
 
+    @Override
+    public List<Long> findReservationTicketIds(long campaignId, String skuId) {
+        ensureRedisAvailable();
+        Map<Long, StaleReservation> map = reservations.get(skuKey(campaignId, skuId));
+        return map == null ? List.of() : List.copyOf(map.keySet());
+    }
+
     // ==================== TicketCachePort ====================
 
     @Override
     public void putQueued(PurchaseTicketView ticket, Duration ttl) {
         ensureRedisAvailable();
-        winningTickets.put(Long.parseLong(ticket.ticketId()), new TimedTicket(ticket, clock.instant().plus(ttl)));
+        writeTicketMonotonic(ticket, ttl);
     }
 
     @Override
     public void putTerminal(PurchaseTicketView ticket, Duration ttl) {
         ensureRedisAvailable();
-        winningTickets.put(Long.parseLong(ticket.ticketId()), new TimedTicket(ticket, clock.instant().plus(ttl)));
+        writeTicketMonotonic(ticket, ttl);
+    }
+
+    private void writeTicketMonotonic(PurchaseTicketView ticket, Duration ttl) {
+        long tid = Long.parseLong(ticket.ticketId());
+        Instant now = clock.instant();
+        winningTickets.compute(tid, (k, existing) -> {
+            if (existing != null && !existing.isExpired(now)) {
+                PurchaseTicketView cur = existing.view();
+                if (ticket.status() == com.xfwang1993.seckill.domain.purchase.TicketStatus.QUEUED) {
+                    return existing;
+                }
+                if (cur.status() == com.xfwang1993.seckill.domain.purchase.TicketStatus.SUCCEEDED
+                        && ticket.status() != com.xfwang1993.seckill.domain.purchase.TicketStatus.SUCCEEDED) {
+                    return existing;
+                }
+                if (cur.status() == com.xfwang1993.seckill.domain.purchase.TicketStatus.FAILED
+                        && ticket.status() != com.xfwang1993.seckill.domain.purchase.TicketStatus.FAILED) {
+                    return existing;
+                }
+                if ((cur.orderStatus() == OrderStatus.PAID || cur.orderStatus() == OrderStatus.CANCELED)
+                        && ticket.orderStatus() != cur.orderStatus()) {
+                    return existing;
+                }
+                if (ticket.orderStatus() == OrderStatus.PENDING_PAYMENT
+                        && (ticket.paymentId() == null || ticket.paymentId().isBlank())
+                        && cur.paymentId() != null && !cur.paymentId().isBlank()) {
+                    return existing;
+                }
+            }
+            return new TimedTicket(ticket, now.plus(ttl));
+        });
     }
 
     @Override
@@ -681,12 +887,27 @@ public final class StandaloneOrderAndQuotaAdapter implements
     @Override
     public void publishOrderCreateSync(OrderCreateMessage message) {
         if (mqUnavailable.get()) {
-            throw new IllegalStateException("RocketMQ broker unavailable (simulated)");
+            throw new PurchaseQueuePort.PublishException(false, "RocketMQ broker unavailable (simulated)");
         }
         Consumer<OrderCreateMessage> handler = this.orderCreateHandler;
         if (handler != null) {
             handler.accept(message);
         }
+    }
+
+    public void clearHotRedisForTest() {
+        businessKeys.clear();
+        redisStocks.clear();
+        reservations.clear();
+        winningTickets.clear();
+    }
+
+    public void removeBusinessKeyForTest(BusinessKey key) {
+        businessKeys.remove(key.redisBusinessKey());
+    }
+
+    public void clearTicketCacheForTest() {
+        winningTickets.clear();
     }
 
     @Override
@@ -734,10 +955,10 @@ public final class StandaloneOrderAndQuotaAdapter implements
     }
 
     private static String skuKey(long campaignId, String skuId) {
-        return campaignId + ":" + skuId;
+        return campaignId + ":" + BusinessKey.encodeComponent(skuId);
     }
 
     private static String activeBizKey(String userId, long campaignId, String skuId) {
-        return userId + "|" + campaignId + "|" + skuId;
+        return BusinessKey.encodeComponent(userId) + "|" + campaignId + "|" + BusinessKey.encodeComponent(skuId);
     }
 }

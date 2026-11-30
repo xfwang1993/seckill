@@ -8,6 +8,8 @@ import com.xfwang1993.seckill.application.order.VerifyTimeoutOrdersUseCase;
 import com.xfwang1993.seckill.application.purchase.ProcessOrderCreationUseCase;
 import com.xfwang1993.seckill.application.purchase.RecoverStaleReservationUseCase;
 import com.xfwang1993.seckill.application.reconciliation.CompensateOrderAsyncUseCase;
+import com.xfwang1993.seckill.infrastructure.observability.BacklogMetricsSampler;
+import com.xfwang1993.seckill.infrastructure.observability.MdcBatchSupport;
 import com.xfwang1993.seckill.infrastructure.standalone.StandaloneAuditEventRepository;
 import com.xfwang1993.seckill.infrastructure.standalone.StandaloneAuthAdapter;
 import com.xfwang1993.seckill.infrastructure.standalone.StandaloneCampaignRepository;
@@ -54,31 +56,37 @@ class StandaloneWiringConfiguration {
         };
     }
 
-    /** A local broker has no delayed delivery. Poll the same durable business-state flags locally. */
+    /** A local broker has no delayed delivery. Poll the same durable business-state flags locally with batch MDC (T114, T122). */
     @Configuration(proxyBeanMethods = false)
     @Profile("!integrations")
     @ConditionalOnProperty(name = "seckill.scheduler.enabled", havingValue = "true")
     @EnableScheduling
     record LocalJobs(VerifyTimeoutOrdersUseCase timeout, CompensateOrderAsyncUseCase compensate,
-                     RecoverStaleReservationUseCase recover, ExecuteRefundUseCase refund) {
+                     RecoverStaleReservationUseCase recover, ExecuteRefundUseCase refund,
+                     BacklogMetricsSampler backlogSampler) {
         @Scheduled(fixedDelay = 5_000)
         void verifyTimeouts() {
-            timeout.execute();
+            MdcBatchSupport.runInBatch("timeout-verify", timeout::execute);
         }
 
         @Scheduled(fixedDelay = 15_000)
         void processOutstandingOrders() {
-            compensate.execute(false);
+            MdcBatchSupport.runInBatch("order-compensate", () -> compensate.execute(false));
         }
 
         @Scheduled(fixedDelay = 2_000)
         void recoverReservations() {
-            recover.execute();
+            MdcBatchSupport.runInBatch("resv-recovery", recover::execute);
         }
 
         @Scheduled(fixedDelay = 10_000)
         void retryRefunds() {
-            refund.retryDueRefunds(200);
+            MdcBatchSupport.runInBatch("refund-retry", () -> refund.retryDueRefunds(200));
+        }
+
+        @Scheduled(fixedDelay = 5_000)
+        void sampleBacklogMetrics() {
+            backlogSampler.sampleNow();
         }
     }
 }

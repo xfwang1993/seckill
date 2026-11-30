@@ -1,6 +1,5 @@
 package com.xfwang1993.seckill.application.campaign;
 
-import com.xfwang1993.seckill.domain.campaign.Campaign;
 import com.xfwang1993.seckill.domain.campaign.CampaignRepository;
 import com.xfwang1993.seckill.domain.campaign.CampaignSku;
 import com.xfwang1993.seckill.domain.shared.BusinessErrorCode;
@@ -11,8 +10,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Use case for ops inventory query by mandatory {@code campaignId} and optional {@code skuId} filter (US3, FR-14, AC-25).
- * Reads directly from authoritative MySQL PK scan (zero cache delay, <= 1s visibility).
+ * Use case for ops inventory query by mandatory {@code campaignId} and optional {@code skuId} filter
+ * (US3, FR-14, AC-25, T120). Reads directly from authoritative MySQL PK without double-scanning SKUs.
  */
 public final class QueryCampaignInventoryUseCase {
 
@@ -39,20 +38,19 @@ public final class QueryCampaignInventoryUseCase {
         if (campaignId <= 0) {
             throw DomainException.invalidParameter("campaignId", "活动 ID 必须为正整数");
         }
-        Campaign campaign = campaignRepository.findById(campaignId)
-                .orElseThrow(() -> new DomainException(BusinessErrorCode.ACTIVITY_NOT_FOUND));
+        // T120: Lightweight existence check (no SKU loading) followed by targeted PK or single campaign scan.
+        if (!campaignRepository.existsById(campaignId)) {
+            throw new DomainException(BusinessErrorCode.ACTIVITY_NOT_FOUND);
+        }
 
-        List<CampaignSku> allSkus = campaignRepository.findSkusByCampaignId(campaignId);
         List<CampaignSku> selected;
         if (optionalSkuId != null && !optionalSkuId.isBlank()) {
             String trimmed = optionalSkuId.trim();
-            CampaignSku match = allSkus.stream()
-                    .filter(s -> s.skuId().equals(trimmed))
-                    .findFirst()
+            CampaignSku match = campaignRepository.findSku(campaignId, trimmed)
                     .orElseThrow(() -> new DomainException(BusinessErrorCode.SKU_NOT_IN_ACTIVITY));
             selected = List.of(match);
         } else {
-            selected = allSkus.isEmpty() ? campaign.skus() : allSkus;
+            selected = campaignRepository.findSkusByCampaignId(campaignId);
         }
 
         int total = 0;

@@ -97,6 +97,17 @@ public final class DeductChannelInventoryUseCase {
                 });
                 return true;
             }
+            if (result != null && result.status() == InventorySystemPort.DeductStatus.INSUFFICIENT) {
+                // T135 (contracts/grpc-outbound.proto:84): INSUFFICIENT triggers IMMEDIATE P1 alert without 60s wait.
+                metricsPort.recordReconciliationDiff(
+                        ReconciliationDomain.EXTERNAL_INVENTORY.name().toLowerCase(),
+                        DiffType.I1_MISSING_EXTERNAL_DEDUCT.name(),
+                        DiffSeverity.P1.name()
+                );
+                transactionTemplate.executeInTransactionWithoutResult(() ->
+                        orderRepository.touchUpdatedAt(order.orderId(), now));
+                return false;
+            }
             handleFailureCooldownAndAlert(order, paidAt, now);
             return false;
         } catch (RuntimeException ex) {

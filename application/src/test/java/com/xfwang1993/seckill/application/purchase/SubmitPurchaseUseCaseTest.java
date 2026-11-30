@@ -1,6 +1,8 @@
 package com.xfwang1993.seckill.application.purchase;
 
 import com.xfwang1993.seckill.application.port.*;
+import com.xfwang1993.seckill.application.support.Fixtures.Transactions;
+import com.xfwang1993.seckill.domain.audit.AuditEventRepository;
 import com.xfwang1993.seckill.domain.campaign.*;
 import com.xfwang1993.seckill.domain.order.SeckillOrderRepository;
 import com.xfwang1993.seckill.domain.purchase.SignedTicketCodec;
@@ -11,6 +13,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 import static com.xfwang1993.seckill.application.support.Fixtures.*;
 import static com.xfwang1993.seckill.domain.shared.BusinessErrorCode.*;
@@ -20,22 +23,29 @@ import static org.mockito.Mockito.*;
 class SubmitPurchaseUseCaseTest {
     final CampaignRepository campaigns = mock(CampaignRepository.class);
     final SeckillOrderRepository orders = mock(SeckillOrderRepository.class);
+    final AuditEventRepository audits = mock(AuditEventRepository.class);
     final CampaignCachePort cache = mock(CampaignCachePort.class);
     final UserRateLimitPort rate = mock(UserRateLimitPort.class);
     final QuotaReservationPort quota = mock(QuotaReservationPort.class);
     final TicketCachePort tickets = mock(TicketCachePort.class);
     final PurchaseQueuePort queue = mock(PurchaseQueuePort.class);
+    final Transactions tx = new Transactions();
     final SignedTicketCodec codec = new SignedTicketCodec("tests-only-secret-material");
-    final SubmitPurchaseUseCase submit = new SubmitPurchaseUseCase(campaigns, orders, cache, rate, quota, tickets,
-            queue, mock(PurchaseMetricsPort.class), codec, () -> 44, CLOCK);
+    final SubmitPurchaseUseCase submit = new SubmitPurchaseUseCase(campaigns, orders, audits, cache, rate, quota, tickets,
+            queue, tx, mock(PurchaseMetricsPort.class), codec, () -> 44, CLOCK);
     final BusinessKey key = new BusinessKey("buyer", 7, "book");
     final SubmitPurchaseUseCase.Command command = new SubmitPurchaseUseCase.Command("buyer", 7, "book", "trace");
 
     @BeforeEach void setAdmissionDecisions() {
+        when(cache.getCachedCampaignMetadata(anyLong(), any())).thenReturn(Optional.empty());
+        when(cache.getActiveBuyerIds(anyLong(), anyString(), any())).thenReturn(Set.of());
         when(rate.checkRateLimitAndDedup(any(), anyLong(), eq(false), any()))
                 .thenReturn(new UserRateLimitPort.CheckResult(UserRateLimitPort.Outcome.PASSED_NO_HOLD, null));
         when(rate.checkRateLimitAndDedup(any(), anyLong(), eq(true), any()))
                 .thenReturn(new UserRateLimitPort.CheckResult(UserRateLimitPort.Outcome.ACQUIRED, null));
+        when(rate.acquireInFlightHold(any(), anyLong(), any()))
+                .thenReturn(new UserRateLimitPort.CheckResult(UserRateLimitPort.Outcome.ACQUIRED, null));
+        when(rate.commitQueuedHold(any(), anyLong())).thenReturn(true);
     }
 
     @Test void authenticationAndInputValidationPrecedeRateAndActivityErrors() {
@@ -52,7 +62,17 @@ class SubmitPurchaseUseCaseTest {
                         new UserRateLimitPort.CheckResult(UserRateLimitPort.Outcome.DUPLICATE, "QUEUED:55"));
         assertError(TOO_MANY_REQUESTS, () -> submit.execute(command));
         assertEquals("55", submit.execute(command).ticketId());
-        verifyNoInteractions(queue, tickets, quota);
+        verifyNoInteractions(queue, quota);
+        verify(tickets, never()).putQueued(any(), any());
+        verify(tickets, never()).putTerminal(any(), any());
+    }
+
+    @Test void rateLimitPrecedesUncachedDatabaseErrors() {
+        when(cache.getCampaignMetadata(eq(999L), any(), any())).thenThrow(new IllegalStateException("db down"));
+        when(rate.checkRateLimitAndDedup(new BusinessKey("buyer", 999, "book"), 0, false, NOW))
+                .thenReturn(new UserRateLimitPort.CheckResult(UserRateLimitPort.Outcome.RATE_LIMITED, null));
+        assertError(TOO_MANY_REQUESTS, () -> submit.execute(new SubmitPurchaseUseCase.Command("buyer", 999, "book", "t")));
+        verify(cache, never()).getCampaignMetadata(eq(999L), any(), any());
     }
 
     @Test void signedFailuresAreQueryableAndDoNotAcquireQuotaOrPublish() {
@@ -70,6 +90,7 @@ class SubmitPurchaseUseCaseTest {
         assertFailed(command, OUT_OF_STOCK);
         verifyNoInteractions(queue, tickets, quota);
         verify(rate, never()).checkRateLimitAndDedup(any(), anyLong(), eq(true), any());
+        verify(rate, never()).acquireInFlightHold(any(), anyLong(), any());
     }
 
     @Test void reservationsAreIsolatedByCampaignAndMqFailureRollsBackOnlyItsTicket() {
@@ -77,7 +98,7 @@ class SubmitPurchaseUseCaseTest {
         allowStock(8);
         when(quota.reserveStock(7, "book", 44, "buyer", NOW)).thenReturn(new QuotaReservationPort.ReserveResult(true, 1));
         when(quota.reserveStock(8, "book", 44, "buyer", NOW)).thenReturn(new QuotaReservationPort.ReserveResult(true, 1));
-        doThrow(new IllegalStateException("broker unavailable")).when(queue)
+        doThrow(new PurchaseQueuePort.PublishException(false, "broker unavailable")).when(queue)
                 .publishOrderCreateSync(argThat(m -> m != null && m.campaignId() == 7));
         assertError(SYSTEM_BUSY, () -> submit.execute(command));
         assertEquals("44", submit.execute(new SubmitPurchaseUseCase.Command("buyer", 8, "book", null)).ticketId());
@@ -87,9 +108,9 @@ class SubmitPurchaseUseCaseTest {
         verify(quota, never()).rollbackReservation(eq(8L), any(), anyLong());
     }
 
-    @Test void aStorageFaultDuringWarmupReleasesTheProvisionalHold() {
+    @Test void aStorageFaultDuringReserveReleasesTheProvisionalHold() {
         allowStock(7);
-        when(quota.getCurrentStock(7, "book")).thenThrow(new IllegalStateException("offline"));
+        when(quota.reserveStock(7, "book", 44, "buyer", NOW)).thenThrow(new IllegalStateException("offline"));
         assertError(SYSTEM_BUSY, () -> submit.execute(command));
         verify(rate).releaseQueuedHold(key, 44);
         verifyNoInteractions(queue);
@@ -102,8 +123,9 @@ class SubmitPurchaseUseCaseTest {
     }
 
     private void allowStock(long campaignId) {
-        when(cache.getCampaignMetadata(eq(campaignId), any(), any()))
-                .thenReturn(Optional.of(campaign(campaignId, NOW, NOW.plusSeconds(100))));
+        Campaign live = campaign(campaignId, NOW, NOW.plusSeconds(100));
+        when(cache.getCachedCampaignMetadata(eq(campaignId), any())).thenReturn(Optional.of(live));
+        when(cache.getCampaignMetadata(eq(campaignId), any(), any())).thenReturn(Optional.of(live));
         when(cache.getStockIndicator(eq(campaignId), eq("book"), any())).thenReturn(StockIndicator.IN_STOCK);
         when(quota.getCurrentStock(campaignId, "book")).thenReturn(OptionalInt.of(2));
     }

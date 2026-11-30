@@ -14,7 +14,7 @@ import java.time.Instant;
 import java.util.Objects;
 
 /**
- * Use case for ops canceling a NOT_STARTED campaign before the T-5m lock window (US2, FR-2, BR-3, AC-14).
+ * Use case for ops canceling a NOT_STARTED campaign before the T-5m lock window (US2, FR-2, BR-3, AC-14, T110).
  */
 public final class CancelCampaignUseCase {
 
@@ -45,17 +45,22 @@ public final class CancelCampaignUseCase {
             throw DomainException.invalidParameter("campaignId", "活动 ID 必须为正整数");
         }
         return distributedLockPort.executeWithCampaignLock(campaignId, LOCK_WAIT, LOCK_LEASE, () -> {
-            Instant now = clock.instant();
+            Instant preCheckNow = clock.instant();
             Campaign existing = campaignRepository.findById(campaignId)
                     .orElseThrow(() -> new DomainException(BusinessErrorCode.ACTIVITY_NOT_FOUND));
-            Campaign canceled = existing.cancel(now);
+            existing.ensureModifiableAt(preCheckNow, "仅允许在活动开始前 5 分钟之前取消未开始活动");
 
-            Instant lockCutoff = now.plus(Campaign.LOCK_LEAD_TIME);
-            boolean updated = transactionTemplate.executeInTransaction(() ->
-                    campaignRepository.cancelGuarded(campaignId, now, existing.version(), lockCutoff));
-            if (!updated) {
-                throw DomainException.invalidState("活动已进入开始前 5 分钟锁定期或不可取消", existing.statusAt(now).name());
-            }
+            // T110: Re-compute commit timestamp & T-5m lock cutoff INSIDE the DB transaction after acquiring connection.
+            Campaign canceled = transactionTemplate.executeInTransaction(() -> {
+                Instant commitNow = clock.instant();
+                Campaign canceledAtCommit = existing.cancel(commitNow);
+                Instant lockCutoff = commitNow.plus(Campaign.LOCK_LEAD_TIME);
+                boolean updated = campaignRepository.cancelGuarded(campaignId, commitNow, existing.version(), lockCutoff);
+                if (!updated) {
+                    throw DomainException.invalidState("活动已进入开始前 5 分钟锁定期或不可取消", existing.statusAt(commitNow).name());
+                }
+                return canceledAtCommit;
+            });
             // Defensively clear any local Caffeine entry (pre-T-5m reads already bypass Caffeine per FR-3.5/F4).
             campaignCachePort.evictCampaignMetadata(campaignId);
             return canceled;

@@ -149,7 +149,10 @@ public final class StandalonePaymentAdapter implements PaymentGatewayPort {
     @Override
     public List<PaymentReconciliationRecord> queryPaymentReconciliationRecords(Instant start, Instant end) {
         return byPaymentId.values().stream()
-                .filter(e -> (start == null || !e.createdAt().isBefore(start)) && (end == null || !e.createdAt().isAfter(end)))
+                .filter(e -> {
+                    Instant ts = e.paidAt() != null ? e.paidAt() : e.createdAt();
+                    return (start == null || !ts.isBefore(start)) && (end == null || !ts.isAfter(end));
+                })
                 .map(e -> new PaymentReconciliationRecord(
                         e.paymentId(), e.orderId(), e.paymentStatus(), e.refundStatus(), e.paidAt(), e.paidAmount()))
                 .toList();

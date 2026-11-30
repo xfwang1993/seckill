@@ -10,6 +10,8 @@ import jakarta.validation.Validator;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -27,14 +29,17 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @RestController
 public final class PaymentCallbackController {
+    private static final Logger log = LoggerFactory.getLogger(PaymentCallbackController.class);
     private final HandlePaymentNotificationUseCase notification;
     private final PurchaseMetricsPort metrics;
     private final ObjectMapper mapper;
     private final Validator validator;
     private final SecretKeySpec callbackKey;
+    private final AtomicInteger inFlightCallbacks = new AtomicInteger(0);
 
     public PaymentCallbackController(HandlePaymentNotificationUseCase notification, PurchaseMetricsPort metrics,
             ObjectMapper mapper, Validator validator, @Value("${seckill.payment-callback.hmac-secret}") String secret) {
@@ -56,41 +61,60 @@ public final class PaymentCallbackController {
     public CallbackAck receive(@RequestHeader(name = "X-Payment-Signature", required = false) String signature,
             @RequestHeader(name = "X-Payment-Timestamp", required = false) String timestamp,
             @RequestBody(required = false) byte[] rawBody) {
-        if (rawBody == null || !validSignature(signature, timestamp, rawBody)) {
-            metrics.recordCallbackRejected("invalid_signature");
-            throw new DomainException(BusinessErrorCode.FORBIDDEN, "支付通知验签失败");
-        }
+        metrics.updateBacklogGauge("payment_notify", inFlightCallbacks.incrementAndGet());
+        try {
+            if (rawBody == null || !validSignature(signature, timestamp, rawBody)) {
+                metrics.recordCallbackRejected("invalid_signature");
+                log.warn("event=payment_callback_rejected reason=invalid_signature timestamp={} bodyBytes={}",
+                        timestamp, rawBody == null ? 0 : rawBody.length);
+                throw new DomainException(BusinessErrorCode.FORBIDDEN, "支付通知验签失败");
+            }
 
-        PaymentNotificationRequest body;
-        try {
-            body = mapper.readValue(rawBody, PaymentNotificationRequest.class);
-        } catch (JacksonException ex) {
-            throw DomainException.invalidParameter("body", "支付通知报文格式不合法");
+            PaymentNotificationRequest body;
+            try {
+                body = mapper.readValue(rawBody, PaymentNotificationRequest.class);
+            } catch (JacksonException ex) {
+                log.warn("event=payment_callback_rejected reason=malformed_json bodyBytes={}", rawBody.length);
+                throw DomainException.invalidParameter("body", "支付通知报文格式不合法");
+            }
+            if (body == null) {
+                log.warn("event=payment_callback_rejected reason=empty_body");
+                throw DomainException.invalidParameter("body", "支付通知不能为空");
+            }
+            var errors = validator.validate(body);
+            if (!errors.isEmpty()) {
+                log.warn("event=payment_callback_rejected reason=invalid_fields orderId={} paymentId={} violations={}",
+                        body.orderId(), body.paymentId(), errors.size());
+                throw DomainException.invalidParameters(errors.stream().map(v ->
+                        new FieldViolation(v.getPropertyPath().toString(), v.getMessage())).toList());
+            }
+            BigDecimal paidAmount;
+            try {
+                paidAmount = body.paidAmount() == null ? null : new BigDecimal(body.paidAmount());
+            } catch (NumberFormatException ex) {
+                log.warn("event=payment_callback_rejected reason=invalid_paid_amount orderId={} paymentId={}",
+                        body.orderId(), body.paymentId());
+                throw DomainException.invalidParameter("paidAmount", "实付金额格式不合法");
+            }
+            var command = new HandlePaymentNotificationUseCase.Command(body.paymentId(), ApiId.parse(body.orderId(), "orderId"),
+                    body.eventType(), paidAmount, body.eventTime());
+            try {
+                notification.execute(command);
+            } catch (DomainException ex) {
+                if (ex.errorCode() == BusinessErrorCode.ORDER_NOT_FOUND) {
+                    log.warn("event=payment_callback_rejected reason=order_not_found orderId={} paymentId={}",
+                            command.orderId(), command.paymentId());
+                }
+                throw ex;
+            } catch (RuntimeException ex) {
+                log.warn("event=payment_callback_deferred orderId={} paymentId={}",
+                        command.orderId(), command.paymentId(), ex);
+                throw new DomainException(BusinessErrorCode.DEPENDENCY_UNAVAILABLE, "支付通知暂未处理，请稍后重试", ex);
+            }
+            return new CallbackAck("PROCESSED");
+        } finally {
+            metrics.updateBacklogGauge("payment_notify", Math.max(0, inFlightCallbacks.decrementAndGet()));
         }
-        if (body == null) {
-            throw DomainException.invalidParameter("body", "支付通知不能为空");
-        }
-        var errors = validator.validate(body);
-        if (!errors.isEmpty()) {
-            throw DomainException.invalidParameters(errors.stream().map(v ->
-                    new FieldViolation(v.getPropertyPath().toString(), v.getMessage())).toList());
-        }
-        BigDecimal paidAmount;
-        try {
-            paidAmount = body.paidAmount() == null ? null : new BigDecimal(body.paidAmount());
-        } catch (NumberFormatException ex) {
-            throw DomainException.invalidParameter("paidAmount", "实付金额格式不合法");
-        }
-        var command = new HandlePaymentNotificationUseCase.Command(body.paymentId(), ApiId.parse(body.orderId(), "orderId"),
-                body.eventType(), paidAmount, body.eventTime());
-        try {
-            notification.execute(command);
-        } catch (DomainException ex) {
-            throw ex;
-        } catch (RuntimeException ex) {
-            throw new DomainException(BusinessErrorCode.DEPENDENCY_UNAVAILABLE, "支付通知暂未处理，请稍后重试", ex);
-        }
-        return new CallbackAck("PROCESSED");
     }
 
     private boolean validSignature(String signature, String timestamp, byte[] body) {

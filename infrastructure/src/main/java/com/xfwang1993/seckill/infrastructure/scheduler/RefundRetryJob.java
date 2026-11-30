@@ -1,6 +1,7 @@
 package com.xfwang1993.seckill.infrastructure.scheduler;
 
 import com.xfwang1993.seckill.application.order.ExecuteRefundUseCase;
+import com.xfwang1993.seckill.infrastructure.observability.MdcBatchSupport;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,9 +25,11 @@ public class RefundRetryJob {
     @Scheduled(fixedDelay = 10_000L)
     @SchedulerLock(name = "seckill_refund_retry", lockAtMostFor = "PT45S", lockAtLeastFor = "PT2S")
     public void run() {
-        int processed = executeRefundUseCase.retryDueRefunds(200);
-        if (processed > 0) {
-            log.info("event=refund_retry_batch processed={}", processed);
-        }
+        MdcBatchSupport.runInBatch("refund-retry", () -> {
+            int processed = executeRefundUseCase.retryDueRefunds(200);
+            if (processed > 0) {
+                log.info("event=refund_retry_batch processed={}", processed);
+            }
+        });
     }
 }

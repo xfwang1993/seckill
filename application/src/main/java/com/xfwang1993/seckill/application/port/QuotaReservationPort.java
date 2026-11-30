@@ -2,7 +2,10 @@ package com.xfwang1993.seckill.application.port;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 
 /**
@@ -33,9 +36,31 @@ public interface QuotaReservationPort {
 
     OptionalInt getCurrentStock(long campaignId, String skuId);
 
+    /**
+     * Batched stock lookup (Redis {@code MGET} in integrations mode) to avoid N+1 RTTs on multi-SKU campaigns (T130).
+     */
+    default Map<String, Integer> getCurrentStocks(long campaignId, Collection<String> skuIds) {
+        Map<String, Integer> result = new LinkedHashMap<>();
+        if (skuIds == null) {
+            return result;
+        }
+        for (String skuId : skuIds) {
+            getCurrentStock(campaignId, skuId).ifPresent(v -> result.put(skuId, v));
+        }
+        return result;
+    }
+
     void removeReservation(long campaignId, String skuId, long ticketId);
 
     List<StaleReservation> findStaleReservations(Instant olderThan);
 
     int countInFlightReservations(long campaignId, String skuId);
+
+    /**
+     * Lists ticket IDs currently recorded in {@code seckill:resv:{campaignId:skuId}} so internal inventory
+     * reconciliation distinguishes genuinely uncommitted in-flight reservations from committed-but-uncleaned rows (T101).
+     */
+    default List<Long> findReservationTicketIds(long campaignId, String skuId) {
+        return List.of();
+    }
 }

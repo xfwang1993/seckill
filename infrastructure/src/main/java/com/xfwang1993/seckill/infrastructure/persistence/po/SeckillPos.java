@@ -19,6 +19,8 @@ public final class SeckillPos {
         @TableId
         public Long campaignId;
         public String name;
+        public String idempotencyKey;
+        public String idempotencyHash;
         public Instant startTime;
         public Instant endTime;
         public Boolean canceled;
@@ -58,6 +60,7 @@ public final class SeckillPos {
         public Instant paymentCreatedAt;
         public Instant payExpireTime;
         public Instant paidAt;
+        public Instant paidEventTime;
         public BigDecimal paidAmount;
         public String cancelReason;
         public Instant canceledAt;
@@ -78,10 +81,13 @@ public final class SeckillPos {
         public Long orderId;
         public String paymentId;
         public String reason;
+        public BigDecimal paidAmount;
+        public Instant paidEventTime;
         public String status;
         public String externalRefundId;
         public String failReason;
         public Integer retryCount;
+        public Long leaseVersion;
         public Instant nextRetryAt;
         public Instant createdAt;
         public Instant updatedAt;
@@ -120,5 +126,6 @@ public final class SeckillPos {
         public String resolutionStatus;
         public Instant resolvedAt;
         public Instant createdAt;
+        public Instant updatedAt;
     }
 }

@@ -28,7 +28,7 @@ public class ReconciliationAndRecoveryIT extends MiddlewareFixtureIT {
         metrics.recordLocalFaultRejection(b, SKU, clock.instant());
         metrics.flushFaults();
         clock.advance(Duration.ofHours(2));
-        var check = new ReconcileInternalInventoryUseCase(campaigns, orders, audits, quota, diffs, metrics, ids, clock);
+        var check = new ReconcileInternalInventoryUseCase(campaigns, orders, refunds, audits, quota, diffs, metrics, ids, clock);
         check.reconcileAll("final");
         check.reconcileAll("daily");
         var attributed = diffs.findAll().stream().filter(d -> d.diffType() == DiffType.LOCAL_FAULT_UNDERSELL)
@@ -53,7 +53,7 @@ public class ReconciliationAndRecoveryIT extends MiddlewareFixtureIT {
     void lostDeliveryIsRecoveredBeforeOrAfterActivityEnd() {
         long id = campaign(2);
         var recovery = new RecoverStaleReservationUseCase(quota, orders, campaigns, audits, tickets, limiter,
-                messages::add, metrics, ids, clock);
+                messages::add, tx, metrics, ids, clock);
         long first = Long.parseLong(purchase(id, "buyer").ticketId());
         messages.clear(); // Process stopped between reservation and successful message consumption.
         clock.advance(Duration.ofSeconds(6));
@@ -114,7 +114,7 @@ public class ReconciliationAndRecoveryIT extends MiddlewareFixtureIT {
         var external = new ReconcileExternalInventoryUseCase(campaigns, orders, inventory, deduct, diffs, metrics, ids, clock);
         external.reconcileCampaignLedger(campaign, "external", campaign.startTime(), clock.instant());
         redis.opsForValue().set(BusinessKey.stockRedisKey(id, SKU), "10");
-        var internal = new ReconcileInternalInventoryUseCase(campaigns, orders, audits, quota, diffs, metrics, ids, clock);
+        var internal = new ReconcileInternalInventoryUseCase(campaigns, orders, refunds, audits, quota, diffs, metrics, ids, clock);
         internal.reconcileAll("internal");
         assertEquals(campaigns.findSku(id, SKU).orElseThrow().remainingStock(), quota.getCurrentStock(id, SKU).orElseThrow());
         Set<DiffType> types = diffs.findAll().stream().map(ReconciliationDiff::diffType).collect(Collectors.toSet());

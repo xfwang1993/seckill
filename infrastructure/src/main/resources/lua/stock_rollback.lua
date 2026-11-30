@@ -8,6 +8,9 @@ local resvKey = KEYS[2]
 local ticketId = ARGV[1]
 
 if redis.call('HDEL', resvKey, ticketId) == 1 then
-    return redis.call('INCR', stockKey)
+    if redis.call('EXISTS', stockKey) == 1 then
+        return redis.call('INCR', stockKey)
+    end
+    return 0
 end
 return -1

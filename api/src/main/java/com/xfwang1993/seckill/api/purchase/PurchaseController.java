@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
 @RequestMapping("/api/v1")
 public final class PurchaseController {
     private static final Pattern TICKET_ALPHABET = Pattern.compile("[A-Za-z0-9._-]+");
+    private static final int MAX_STANDARD_TICKET_LENGTH = 256;
+    private static final int MAX_LEGACY_FAILED_TICKET_LENGTH = 512;
     private final SubmitPurchaseUseCase submit;
     private final QueryPurchaseResultUseCase query;
 
@@ -59,8 +61,10 @@ public final class PurchaseController {
 
     @GetMapping("/purchase-tickets/{ticketId}")
     public PurchaseTicketResult result(@PathVariable String ticketId, HttpServletRequest request) {
-        // Previously issued signed tickets can exceed 256 characters for multibyte identifiers.
-        if (!TICKET_ALPHABET.matcher(ticketId).matches() || (ticketId.length() > 256 && !ticketId.startsWith("F1."))) {
+        // Previously issued legacy F1 signed tickets can exceed 256 characters for multibyte identifiers,
+        // but must still be bounded to prevent unbounded path-parameter allocation (T134).
+        int maxLen = ticketId.startsWith("F1.") ? MAX_LEGACY_FAILED_TICKET_LENGTH : MAX_STANDARD_TICKET_LENGTH;
+        if (!TICKET_ALPHABET.matcher(ticketId).matches() || ticketId.length() > maxLen) {
             throw new DomainException(BusinessErrorCode.TICKET_NOT_FOUND);
         }
         var ticket = query.execute(AuthInterceptor.requireUserId(request), ticketId);

@@ -6,36 +6,68 @@ import com.xfwang1993.seckill.domain.campaign.CampaignSku;
 import com.xfwang1993.seckill.domain.shared.Money;
 import com.xfwang1993.seckill.infrastructure.persistence.mapper.CampaignMapper;
 import com.xfwang1993.seckill.infrastructure.persistence.po.SeckillPos;
+import org.springframework.dao.DuplicateKeyException;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * MyBatis-Plus {@link CampaignRepository} operating on {@code seckill_campaign} and {@code seckill_campaign_sku} (T020).
+ * MyBatis-Plus {@link CampaignRepository} operating on {@code seckill_campaign} and {@code seckill_campaign_sku}
+ * (T020, T110, T120, T121).
  */
 public final class MybatisCampaignRepository implements CampaignRepository {
 
     private final CampaignMapper mapper;
+    private final boolean enforceDbClock;
 
-    public MybatisCampaignRepository(CampaignMapper mapper) {
+    public MybatisCampaignRepository(CampaignMapper mapper, Clock clock) {
         this.mapper = Objects.requireNonNull(mapper);
+        this.enforceDbClock = Clock.systemUTC().equals(clock);
     }
 
     @Override
     public void saveNew(Campaign campaign) {
-        mapper.insert(toPo(campaign));
+        mapper.insert(toPo(campaign, null, null));
         for (CampaignSku sku : campaign.skus()) {
             mapper.insertSku(toSkuPo(sku));
         }
     }
 
     @Override
+    public Optional<IdempotentCampaign> findByIdempotencyKey(String idempotencyKey) {
+        SeckillPos.CampaignPo po = mapper.selectByIdempotencyKey(idempotencyKey);
+        if (po == null) {
+            return Optional.empty();
+        }
+        List<CampaignSku> skus = findSkusByCampaignId(po.campaignId);
+        return Optional.of(new IdempotentCampaign(toDomain(po, skus), po.idempotencyHash));
+    }
+
+    @Override
+    public IdempotentSaveResult saveNewIdempotent(Campaign campaign, String idempotencyKey, String requestHash) {
+        try {
+            mapper.insert(toPo(campaign, idempotencyKey, requestHash));
+        } catch (DuplicateKeyException ex) {
+            String message = String.valueOf(ex.getMostSpecificCause().getMessage());
+            if (message.contains("uk_campaign_idempotency")) {
+                return IdempotentSaveResult.DUPLICATE_KEY;
+            }
+            throw ex;
+        }
+        for (CampaignSku sku : campaign.skus()) {
+            mapper.insertSku(toSkuPo(sku));
+        }
+        return IdempotentSaveResult.SAVED;
+    }
+
+    @Override
     public boolean replaceAllGuarded(Campaign updated, long expectedVersion, Instant lockCutoff) {
         int rows = mapper.updateGuarded(
                 updated.campaignId(), updated.name(), updated.startTime(), updated.endTime(),
-                updated.updatedAt(), expectedVersion, lockCutoff);
+                updated.updatedAt(), expectedVersion, lockCutoff, enforceDbClock);
         if (rows != 1) {
             return false;
         }
@@ -48,7 +80,7 @@ public final class MybatisCampaignRepository implements CampaignRepository {
 
     @Override
     public boolean cancelGuarded(long campaignId, Instant canceledAt, long expectedVersion, Instant lockCutoff) {
-        return mapper.cancelGuarded(campaignId, canceledAt, expectedVersion, lockCutoff) == 1;
+        return mapper.cancelGuarded(campaignId, canceledAt, expectedVersion, lockCutoff, enforceDbClock) == 1;
     }
 
     @Override
@@ -62,9 +94,23 @@ public final class MybatisCampaignRepository implements CampaignRepository {
     }
 
     @Override
+    public boolean existsById(long campaignId) {
+        return mapper.existsCampaignById(campaignId) > 0;
+    }
+
+    @Override
     public List<Campaign> findVisibleForCend(Instant serverNow) {
         return mapper.selectVisibleForCend(serverNow).stream()
                 .map(po -> toDomain(po, findSkusByCampaignId(po.campaignId)))
+                .toList();
+    }
+
+    @Override
+    public List<CampaignSummary> findVisibleSummariesForCend(Instant serverNow) {
+        // T120: Single-query projection without loading SKU rows.
+        return mapper.selectVisibleForCend(serverNow).stream()
+                .map(po -> new CampaignSummary(
+                        po.campaignId, po.name, po.startTime, po.endTime, Boolean.TRUE.equals(po.canceled)))
                 .toList();
     }
 
@@ -78,6 +124,20 @@ public final class MybatisCampaignRepository implements CampaignRepository {
     @Override
     public List<Campaign> findEndedCampaignsBefore(Instant endedBefore) {
         return mapper.selectEndedBefore(endedBefore).stream()
+                .map(po -> toDomain(po, findSkusByCampaignId(po.campaignId)))
+                .toList();
+    }
+
+    @Override
+    public List<Campaign> findEndedCampaignsBefore(Instant endedBefore, long afterCampaignId, int limit) {
+        return mapper.selectEndedBeforePaged(endedBefore, afterCampaignId, limit).stream()
+                .map(po -> toDomain(po, findSkusByCampaignId(po.campaignId)))
+                .toList();
+    }
+
+    @Override
+    public List<Campaign> findCampaignsActiveOrEndedSince(Instant endedAfter) {
+        return mapper.selectActiveOrEndedSince(endedAfter).stream()
                 .map(po -> toDomain(po, findSkusByCampaignId(po.campaignId)))
                 .toList();
     }
@@ -120,10 +180,17 @@ public final class MybatisCampaignRepository implements CampaignRepository {
         return mapper.incrementExternalDeductedStock(campaignId, skuId) == 1;
     }
 
-    private static SeckillPos.CampaignPo toPo(Campaign c) {
+    @Override
+    public void lockSkuRow(long campaignId, String skuId) {
+        mapper.lockSkuRow(campaignId, skuId);
+    }
+
+    private static SeckillPos.CampaignPo toPo(Campaign c, String idempotencyKey, String idempotencyHash) {
         SeckillPos.CampaignPo po = new SeckillPos.CampaignPo();
         po.campaignId = c.campaignId();
         po.name = c.name();
+        po.idempotencyKey = idempotencyKey;
+        po.idempotencyHash = idempotencyHash;
         po.startTime = c.startTime();
         po.endTime = c.endTime();
         po.canceled = c.canceled();

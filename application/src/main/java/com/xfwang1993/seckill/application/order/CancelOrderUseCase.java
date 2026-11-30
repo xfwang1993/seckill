@@ -128,7 +128,13 @@ public final class CancelOrderUseCase {
             }
             transactionTemplate.registerAfterCommit(() -> {
                 emitCancelAudits(snapshot, reason, now);
-                if (!syncCanceledOrderToRedis(orderId)) {
+                boolean synced = false;
+                try {
+                    synced = syncCanceledOrderToRedis(orderId);
+                } catch (RuntimeException ignored) {
+                    // Fallback to async MQ/sparse scan below (T128).
+                }
+                if (!synced) {
                     try {
                         orderAsyncEventPort.publishRedisSync(orderId, snapshot.campaignId(), snapshot.skuId(), REDIS_SYNC_RETRY_DELAY);
                     } catch (RuntimeException ignored) {
@@ -162,12 +168,17 @@ public final class CancelOrderUseCase {
             quotaReservationPort.restoreCanceledStock(order.campaignId(), order.skuId(), order.orderId(), totalStock);
             userRateLimitPort.deleteBusinessKey(new BusinessKey(order.userId(), order.campaignId(), order.skuId()), order.ticketId());
             campaignCachePort.evictStockIndicator(order.campaignId(), order.skuId());
+            campaignCachePort.evictActiveBuyerIds(order.campaignId(), order.skuId());
             transactionTemplate.executeInTransactionWithoutResult(() ->
                     orderRepository.markRedisSynced(order.orderId(), clock.instant()));
             return true;
         } catch (RuntimeException ex) {
-            transactionTemplate.executeInTransactionWithoutResult(() ->
-                    orderRepository.touchUpdatedAt(order.orderId(), clock.instant()));
+            try {
+                transactionTemplate.executeInTransactionWithoutResult(() ->
+                        orderRepository.touchUpdatedAt(order.orderId(), clock.instant()));
+            } catch (RuntimeException ignored) {
+                // T128: Never propagate auxiliary touch error out of afterCommit.
+            }
             return false;
         }
     }
@@ -178,23 +189,32 @@ public final class CancelOrderUseCase {
             case USER_CANCEL -> AuditEventType.ORDER_CANCELED_USER;
             case PAYMENT_FAILED -> AuditEventType.ORDER_CANCELED_PAY_FAILED;
         };
+        String source = switch (reason) {
+            case TIMEOUT -> "TIMEOUT_VERIFY";
+            case USER_CANCEL -> "USER_CANCEL";
+            case PAYMENT_FAILED -> "PAYMENT_CALLBACK";
+        };
         AuditEvent cancelEvent = new AuditEvent(
                 idGenerator.nextId(), order.campaignId(), order.skuId(), order.orderId(), order.userId(),
-                cancelType, 0, Long.toString(order.orderId()), reason.name(), "CANCEL_ORDER", now
+                cancelType, 0, Long.toString(order.orderId()), reason.name(), source, now
         );
         AuditEvent restoreEvent = new AuditEvent(
                 idGenerator.nextId(), order.campaignId(), order.skuId(), order.orderId(), order.userId(),
-                AuditEventType.STOCK_RESTORE, +1, Long.toString(order.orderId()), reason.name(), "CANCEL_ORDER", now
+                AuditEventType.STOCK_RESTORE, +1, Long.toString(order.orderId()), reason.name(), source, now
         );
-        publishOrSaveAudit(cancelEvent);
-        publishOrSaveAudit(restoreEvent);
+        publishOrSaveAuditSafely(cancelEvent);
+        publishOrSaveAuditSafely(restoreEvent);
     }
 
-    private void publishOrSaveAudit(AuditEvent event) {
+    private void publishOrSaveAuditSafely(AuditEvent event) {
         try {
-            orderAsyncEventPort.publishAuditEvent(event);
-        } catch (RuntimeException ex) {
-            auditEventRepository.saveIgnore(event);
+            try {
+                orderAsyncEventPort.publishAuditEvent(event);
+            } catch (RuntimeException mqEx) {
+                auditEventRepository.saveIgnore(event);
+            }
+        } catch (RuntimeException ignored) {
+            // T128: Post-commit audit failure must never skip Redis restore or fail committed cancel; T103 backfills.
         }
     }
 }

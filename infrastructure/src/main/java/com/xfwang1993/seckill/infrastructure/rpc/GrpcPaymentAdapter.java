@@ -15,9 +15,11 @@ import com.xfwang1993.seckill.infrastructure.rpc.proto.v1.QueryPaymentStatusResp
 import com.xfwang1993.seckill.infrastructure.rpc.proto.v1.RefundRequest;
 import com.xfwang1993.seckill.infrastructure.rpc.proto.v1.RefundResponse;
 import io.github.resilience4j.bulkhead.Bulkhead;
+import io.github.resilience4j.bulkhead.BulkheadConfig;
 import io.github.resilience4j.bulkhead.BulkheadFullException;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.grpc.ManagedChannel;
 import io.grpc.Status;
 import io.grpc.StatusRuntimeException;
@@ -26,16 +28,20 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * gRPC adapter for {@code PaymentService} with 3 independent circuit breakers (create / query / refund)
- * and Resilience4j Bulkhead isolation (T015, F5).
+ * gRPC adapter for {@code PaymentService} with 4 independent circuit breakers (create / query / refund / reconcile)
+ * and isolated online vs reconciliation Resilience4j Bulkheads (T015, T116, F5).
  */
 public final class GrpcPaymentAdapter implements PaymentGatewayPort {
+
+    private static final int MAX_RECONCILE_PAGES = 500;
 
     private final List<PaymentServiceGrpc.PaymentServiceBlockingStub> stubs;
     private final AtomicInteger roundRobin = new AtomicInteger(0);
@@ -46,7 +52,9 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
     private final CircuitBreaker createCircuitBreaker;
     private final CircuitBreaker queryCircuitBreaker;
     private final CircuitBreaker refundCircuitBreaker;
+    private final CircuitBreaker reconcileCircuitBreaker;
     private final Bulkhead bulkhead;
+    private final Bulkhead reconcileBulkhead;
     private final PurchaseMetricsPort metricsPort;
 
     public GrpcPaymentAdapter(
@@ -60,6 +68,30 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
             CircuitBreaker refundCircuitBreaker,
             Bulkhead bulkhead,
             PurchaseMetricsPort metricsPort) {
+        this(channels, createDeadlineMs, queryDeadlineMs, refundDeadlineMs, reconcileDeadlineMs,
+                createCircuitBreaker, queryCircuitBreaker, refundCircuitBreaker,
+                CircuitBreaker.of("paymentReconcile", CircuitBreakerConfig.custom()
+                        .failureRateThreshold(50).slidingWindowSize(10).minimumNumberOfCalls(5)
+                        .waitDurationInOpenState(Duration.ofSeconds(10)).permittedNumberOfCallsInHalfOpenState(3).build()),
+                bulkhead,
+                Bulkhead.of("paymentReconcileBulkhead", BulkheadConfig.custom()
+                        .maxWaitDuration(Duration.ZERO).maxConcurrentCalls(4).build()),
+                metricsPort);
+    }
+
+    public GrpcPaymentAdapter(
+            List<ManagedChannel> channels,
+            long createDeadlineMs,
+            long queryDeadlineMs,
+            long refundDeadlineMs,
+            long reconcileDeadlineMs,
+            CircuitBreaker createCircuitBreaker,
+            CircuitBreaker queryCircuitBreaker,
+            CircuitBreaker refundCircuitBreaker,
+            CircuitBreaker reconcileCircuitBreaker,
+            Bulkhead bulkhead,
+            Bulkhead reconcileBulkhead,
+            PurchaseMetricsPort metricsPort) {
         if (channels == null || channels.isEmpty()) {
             throw new IllegalArgumentException("channels must not be empty");
         }
@@ -71,8 +103,18 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
         this.createCircuitBreaker = Objects.requireNonNull(createCircuitBreaker);
         this.queryCircuitBreaker = Objects.requireNonNull(queryCircuitBreaker);
         this.refundCircuitBreaker = Objects.requireNonNull(refundCircuitBreaker);
+        this.reconcileCircuitBreaker = Objects.requireNonNull(reconcileCircuitBreaker);
         this.bulkhead = Objects.requireNonNull(bulkhead);
+        this.reconcileBulkhead = Objects.requireNonNull(reconcileBulkhead);
         this.metricsPort = Objects.requireNonNull(metricsPort);
+    }
+
+    public Bulkhead bulkhead() {
+        return bulkhead;
+    }
+
+    public Bulkhead reconcileBulkhead() {
+        return reconcileBulkhead;
     }
 
     @Override
@@ -173,17 +215,22 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
         String statusTag = "unavailable";
         try {
             List<PaymentReconciliationRecord> all = new ArrayList<>();
+            Set<String> seenTokens = new HashSet<>();
             String pageToken = "";
-            do {
+            for (int page = 0; page < MAX_RECONCILE_PAGES; page++) {
+                final String token = pageToken;
                 QueryPaymentReconciliationRequest req = QueryPaymentReconciliationRequest.newBuilder()
                         .setStartEpochMs(start == null ? 0L : start.toEpochMilli())
                         .setEndEpochMs(end == null ? Long.MAX_VALUE : end.toEpochMilli())
-                        .setPageToken(pageToken)
+                        .setPageToken(token)
                         .setPageSize(500)
                         .build();
-                QueryPaymentReconciliationResponse resp = nextStub()
-                        .withDeadlineAfter(reconcileDeadlineMs, TimeUnit.MILLISECONDS)
-                        .queryPaymentReconciliationRecords(req);
+                QueryPaymentReconciliationResponse resp = Bulkhead.decorateSupplier(
+                        reconcileBulkhead,
+                        CircuitBreaker.decorateSupplier(reconcileCircuitBreaker, () ->
+                                nextStub().withDeadlineAfter(reconcileDeadlineMs, TimeUnit.MILLISECONDS)
+                                        .queryPaymentReconciliationRecords(req))
+                ).get();
                 for (PaymentReconciliationItem item : resp.getItemsList()) {
                     all.add(new PaymentReconciliationRecord(
                             item.getPaymentId(),
@@ -195,9 +242,15 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
                     ));
                 }
                 pageToken = resp.getNextPageToken();
-            } while (pageToken != null && !pageToken.isBlank());
+                if (pageToken == null || pageToken.isBlank() || !seenTokens.add(pageToken)) {
+                    break;
+                }
+            }
             statusTag = "ok";
             return all;
+        } catch (CallNotPermittedException | BulkheadFullException ex) {
+            statusTag = "circuit_open";
+            throw new DomainException(BusinessErrorCode.PAYMENT_UNAVAILABLE, "支付对账账单拉取熔断", ex);
         } catch (StatusRuntimeException ex) {
             statusTag = ex.getStatus().getCode() == Status.Code.DEADLINE_EXCEEDED ? "timeout" : "unavailable";
             throw new DomainException(BusinessErrorCode.PAYMENT_UNAVAILABLE, "支付对账账单拉取失败", ex);
@@ -211,12 +264,16 @@ public final class GrpcPaymentAdapter implements PaymentGatewayPort {
     }
 
     private static RemotePaymentStatus mapPaymentStatus(com.xfwang1993.seckill.infrastructure.rpc.proto.v1.RemotePaymentStatus s) {
+        if (s == null) {
+            return RemotePaymentStatus.UNKNOWN;
+        }
         return switch (s) {
+            case REMOTE_PAYMENT_STATUS_UNPAID -> RemotePaymentStatus.UNPAID;
             case REMOTE_PAYMENT_STATUS_PAID -> RemotePaymentStatus.PAID;
             case REMOTE_PAYMENT_STATUS_FAILED -> RemotePaymentStatus.FAILED;
             case REMOTE_PAYMENT_STATUS_CLOSED -> RemotePaymentStatus.CLOSED;
             case REMOTE_PAYMENT_STATUS_NOT_FOUND -> RemotePaymentStatus.NOT_FOUND;
-            default -> RemotePaymentStatus.UNPAID;
+            default -> RemotePaymentStatus.UNKNOWN;
         };
     }
 

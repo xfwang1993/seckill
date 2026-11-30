@@ -17,7 +17,13 @@ import com.xfwang1993.seckill.application.order.GetOrCreatePaymentUseCase;
 import com.xfwang1993.seckill.application.order.HandlePaymentNotificationUseCase;
 import com.xfwang1993.seckill.application.order.QueryOrderUseCase;
 import com.xfwang1993.seckill.application.order.VerifyTimeoutOrdersUseCase;
+import com.xfwang1993.seckill.application.port.CampaignCachePort;
+import com.xfwang1993.seckill.application.port.InventorySystemPort;
+import com.xfwang1993.seckill.application.port.PaymentGatewayPort;
 import com.xfwang1993.seckill.application.port.PurchaseMetricsPort;
+import com.xfwang1993.seckill.application.port.QuotaReservationPort;
+import com.xfwang1993.seckill.application.port.ReadRoutingPort;
+import com.xfwang1993.seckill.application.port.TaskContextPropagator;
 import com.xfwang1993.seckill.application.purchase.ProcessOrderCreationUseCase;
 import com.xfwang1993.seckill.application.purchase.QueryPurchaseResultUseCase;
 import com.xfwang1993.seckill.application.purchase.RecoverStaleReservationUseCase;
@@ -26,10 +32,16 @@ import com.xfwang1993.seckill.application.reconciliation.CompensateOrderAsyncUse
 import com.xfwang1993.seckill.application.reconciliation.ReconcileExternalInventoryUseCase;
 import com.xfwang1993.seckill.application.reconciliation.ReconcileInternalInventoryUseCase;
 import com.xfwang1993.seckill.application.reconciliation.ReconcilePaymentUseCase;
+import com.xfwang1993.seckill.domain.campaign.CampaignRepository;
+import com.xfwang1993.seckill.domain.order.RefundRecordRepository;
+import com.xfwang1993.seckill.domain.order.SeckillOrderRepository;
 import com.xfwang1993.seckill.domain.purchase.SignedTicketCodec;
 import com.xfwang1993.seckill.domain.shared.TsidGenerator;
 import com.xfwang1993.seckill.infrastructure.cache.CaffeineLocalCacheAdapter;
+import com.xfwang1993.seckill.infrastructure.observability.BacklogMetricsSampler;
+import com.xfwang1993.seckill.infrastructure.observability.MdcBatchSupport;
 import com.xfwang1993.seckill.infrastructure.observability.MicrometerPurchaseMetricsAdapter;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -43,15 +55,12 @@ import java.time.Duration;
         CancelCampaignUseCase.class,
         CreateCampaignUseCase.class,
         QueryCampaignInventoryUseCase.class,
-        QueryCampaignUseCase.class,
         UpdateCampaignUseCase.class,
         CancelOrderUseCase.class,
         DeductChannelInventoryUseCase.class,
         ExecuteRefundUseCase.class,
         GetOrCreatePaymentUseCase.class,
         HandlePaymentNotificationUseCase.class,
-        QueryOrderUseCase.class,
-        VerifyTimeoutOrdersUseCase.class,
         ProcessOrderCreationUseCase.class,
         QueryPurchaseResultUseCase.class,
         RecoverStaleReservationUseCase.class,
@@ -69,6 +78,66 @@ class SeckillWiringConfiguration {
     @Bean
     Clock clock() {
         return Clock.systemUTC();
+    }
+
+    @Bean
+    TaskContextPropagator taskContextPropagator() {
+        return MdcBatchSupport.propagator();
+    }
+
+    @Bean
+    QueryCampaignUseCase queryCampaignUseCase(
+            CampaignRepository campaignRepository,
+            CampaignCachePort campaignCachePort,
+            QuotaReservationPort quotaReservationPort,
+            InventorySystemPort inventorySystemPort,
+            ObjectProvider<ReadRoutingPort> readRoutingPort,
+            Clock clock) {
+        return new QueryCampaignUseCase(
+                campaignRepository,
+                campaignCachePort,
+                quotaReservationPort,
+                inventorySystemPort,
+                readRoutingPort.getIfAvailable(() -> ReadRoutingPort.DIRECT),
+                clock);
+    }
+
+    @Bean
+    QueryOrderUseCase queryOrderUseCase(
+            SeckillOrderRepository orderRepository,
+            ObjectProvider<ReadRoutingPort> readRoutingPort) {
+        return new QueryOrderUseCase(
+                orderRepository,
+                readRoutingPort.getIfAvailable(() -> ReadRoutingPort.DIRECT));
+    }
+
+    @Bean
+    VerifyTimeoutOrdersUseCase verifyTimeoutOrdersUseCase(
+            SeckillOrderRepository orderRepository,
+            PaymentGatewayPort paymentGatewayPort,
+            HandlePaymentNotificationUseCase paymentNotificationUseCase,
+            CancelOrderUseCase cancelOrderUseCase,
+            PurchaseMetricsPort metricsPort,
+            TaskContextPropagator taskContextPropagator,
+            Clock clock) {
+        return new VerifyTimeoutOrdersUseCase(
+                orderRepository,
+                paymentGatewayPort,
+                paymentNotificationUseCase,
+                cancelOrderUseCase,
+                metricsPort,
+                taskContextPropagator,
+                clock);
+    }
+
+    @Bean
+    BacklogMetricsSampler backlogMetricsSampler(
+            SeckillOrderRepository orderRepository,
+            RefundRecordRepository refundRepository,
+            QuotaReservationPort quotaReservationPort,
+            PurchaseMetricsPort metricsPort,
+            Clock clock) {
+        return new BacklogMetricsSampler(orderRepository, refundRepository, quotaReservationPort, metricsPort, clock);
     }
 
     @Bean

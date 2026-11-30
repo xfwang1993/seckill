@@ -95,18 +95,22 @@ public final class GetOrCreatePaymentUseCase {
         boolean updated = transactionTemplate.executeInTransaction(() ->
                 orderRepository.markPaymentCreated(order.orderId(), created.paymentId(), created.createdAt(), newExpire, updateNow));
         SeckillOrder latest = orderRepository.findById(order.orderId()).orElse(order);
-        if (!updated && (latest.status() != OrderStatus.PENDING_PAYMENT || latest.paymentId() == null || latest.isPayExpiredAt(clock.instant()))) {
+        refreshRedisBestEffort(latest);
+        if (latest.status() != OrderStatus.PENDING_PAYMENT) {
+            throw DomainException.invalidState("订单状态已变更，无法获取支付单", latest.status().name());
+        }
+        if ((!updated && latest.paymentId() == null) || latest.isPayExpiredAt(clock.instant())) {
             throw DomainException.invalidState("订单状态已变更，无法获取支付单",
                     latest.isPayExpiredAt(clock.instant()) ? "EXPIRED" : latest.status().name());
         }
-        refreshRedisBestEffort(latest);
         return new PaymentInfo(latest.orderId(), latest.paymentId() != null ? latest.paymentId() : created.paymentId(),
                 latest.payExpireTime() != null ? latest.payExpireTime() : newExpire);
     }
 
     /**
      * Async compensation entry point invoked by {@code PaymentCreateConsumer} and {@code OrderAsyncCompensateJob}.
-     * Performs live-state pruning (Gap #4): abandons canceled/expired orders immediately.
+     * Performs live-state pruning (Gap #4): abandons canceled/expired orders immediately, and idempotently backfills
+     * {@code payment_created_at} + {@code pay_expire_time} if a {@code PAID} callback arrived before the create receipt (T098).
      *
      * @return true if completed/pruned (no further retry needed), false if transient failure requires retry
      */
@@ -117,6 +121,35 @@ public final class GetOrCreatePaymentUseCase {
         }
         SeckillOrder order = orderOpt.get();
         Instant now = clock.instant();
+        if (order.paymentCreatedAt() != null) {
+            return true;
+        }
+        if (order.status() == OrderStatus.PAID && order.paymentId() != null) {
+            // T098: PAID callback beat CreatePayment receipt — idempotently backfill payment_created_at & pay_expire_time.
+            try {
+                PaymentGatewayPort.CreatePaymentResult created = paymentGatewayPort.createPayment(
+                        order.orderId(), order.userId(), order.skuId(), SeckillOrder.FIXED_QUANTITY);
+                if (created != null && created.createdAt() != null && order.paymentId().equals(created.paymentId())) {
+                    Instant newExpire = created.createdAt().plus(SeckillOrder.PAYMENT_WINDOW);
+                    Instant updateNow = clock.instant();
+                    transactionTemplate.executeInTransactionWithoutResult(() ->
+                            orderRepository.markPaymentCreated(order.orderId(), created.paymentId(), created.createdAt(), newExpire, updateNow));
+                    orderRepository.findById(order.orderId()).ifPresent(this::refreshRedisBestEffort);
+                } else if (order.paymentSyncState() == PaymentSyncState.PENDING) {
+                    transactionTemplate.executeInTransactionWithoutResult(() ->
+                            orderRepository.markPaymentSyncAbandoned(order.orderId(), clock.instant()));
+                }
+                return true;
+            } catch (RuntimeException ex) {
+                try {
+                    transactionTemplate.executeInTransactionWithoutResult(() ->
+                            orderRepository.touchUpdatedAt(order.orderId(), clock.instant()));
+                } catch (RuntimeException ignored) {
+                    // Best-effort cooldown touch.
+                }
+                return false;
+            }
+        }
         if (order.paymentId() != null || order.paymentSyncState() != PaymentSyncState.PENDING) {
             return true;
         }
@@ -138,8 +171,12 @@ public final class GetOrCreatePaymentUseCase {
             orderRepository.findById(order.orderId()).ifPresent(this::refreshRedisBestEffort);
             return true;
         } catch (RuntimeException ex) {
-            transactionTemplate.executeInTransactionWithoutResult(() ->
-                    orderRepository.touchUpdatedAt(order.orderId(), clock.instant()));
+            try {
+                transactionTemplate.executeInTransactionWithoutResult(() ->
+                        orderRepository.touchUpdatedAt(order.orderId(), clock.instant()));
+            } catch (RuntimeException ignored) {
+                // Best-effort cooldown touch.
+            }
             return false;
         }
     }
@@ -158,7 +195,8 @@ public final class GetOrCreatePaymentUseCase {
         }
         try {
             if (order.status() == OrderStatus.PENDING_PAYMENT) {
-                userRateLimitPort.markPendingPayment(key, order.ticketId(), order.orderId(), order.paymentId());
+                userRateLimitPort.markPendingPayment(key, order.ticketId(), order.orderId(), order.paymentId(),
+                        order.payExpireTime(), clock.instant());
             }
         } catch (RuntimeException ignored) {
             // Best-effort refresh.

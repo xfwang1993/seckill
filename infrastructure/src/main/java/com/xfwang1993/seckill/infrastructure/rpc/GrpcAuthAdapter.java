@@ -18,12 +18,15 @@ import io.grpc.StatusRuntimeException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
 
 /**
  * gRPC adapter invoking {@code AuthService.VerifyCookie} with 50ms deadline, Resilience4j CircuitBreaker + Bulkhead,
- * single-place retry on transient {@code UNAVAILABLE}, and Fail-Closed {@code SYSTEM_BUSY} mapping (T015, F5, F13).
+ * jittered single-place retry on transient {@code UNAVAILABLE} (suppressed when ingress is overloaded, T116),
+ * and Fail-Closed {@code SYSTEM_BUSY} mapping (T015, F5, F13).
  */
 public final class GrpcAuthAdapter implements AuthPort {
 
@@ -33,6 +36,7 @@ public final class GrpcAuthAdapter implements AuthPort {
     private final CircuitBreaker circuitBreaker;
     private final Bulkhead bulkhead;
     private final PurchaseMetricsPort metricsPort;
+    private final BooleanSupplier overloadedSupplier;
 
     public GrpcAuthAdapter(
             List<ManagedChannel> channels,
@@ -40,6 +44,16 @@ public final class GrpcAuthAdapter implements AuthPort {
             CircuitBreaker circuitBreaker,
             Bulkhead bulkhead,
             PurchaseMetricsPort metricsPort) {
+        this(channels, deadlineMillis, circuitBreaker, bulkhead, metricsPort, () -> false);
+    }
+
+    public GrpcAuthAdapter(
+            List<ManagedChannel> channels,
+            long deadlineMillis,
+            CircuitBreaker circuitBreaker,
+            Bulkhead bulkhead,
+            PurchaseMetricsPort metricsPort,
+            BooleanSupplier overloadedSupplier) {
         if (channels == null || channels.isEmpty()) {
             throw new IllegalArgumentException("channels must not be empty");
         }
@@ -48,6 +62,15 @@ public final class GrpcAuthAdapter implements AuthPort {
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker);
         this.bulkhead = Objects.requireNonNull(bulkhead);
         this.metricsPort = Objects.requireNonNull(metricsPort);
+        this.overloadedSupplier = overloadedSupplier == null ? () -> false : overloadedSupplier;
+    }
+
+    public CircuitBreaker circuitBreaker() {
+        return circuitBreaker;
+    }
+
+    public Bulkhead bulkhead() {
+        return bulkhead;
     }
 
     @Override
@@ -83,9 +106,22 @@ public final class GrpcAuthAdapter implements AuthPort {
         try {
             return nextStub().withDeadlineAfter(deadlineMillis, TimeUnit.MILLISECONDS).verifyCookie(req);
         } catch (StatusRuntimeException ex) {
-            long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineAtNanos - System.nanoTime());
-            if (ex.getStatus().getCode() == Status.Code.UNAVAILABLE && remainingMs > 10) {
-                return nextStub().withDeadlineAfter(remainingMs, TimeUnit.MILLISECONDS).verifyCookie(req);
+            // T116: Suppress retry completely under overload so we never amplify traffic to external Auth.
+            if (ex.getStatus().getCode() == Status.Code.UNAVAILABLE && !overloadedSupplier.getAsBoolean()) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineAtNanos - System.nanoTime());
+                if (remainingMs > 15) {
+                    long jitterMs = ThreadLocalRandom.current().nextLong(1, 6);
+                    try {
+                        Thread.sleep(jitterMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ex;
+                    }
+                    long afterJitterMs = TimeUnit.NANOSECONDS.toMillis(deadlineAtNanos - System.nanoTime());
+                    if (afterJitterMs > 10) {
+                        return nextStub().withDeadlineAfter(afterJitterMs, TimeUnit.MILLISECONDS).verifyCookie(req);
+                    }
+                }
             }
             throw ex;
         }

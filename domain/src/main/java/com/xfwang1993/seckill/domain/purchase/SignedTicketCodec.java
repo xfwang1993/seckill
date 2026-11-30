@@ -43,7 +43,9 @@ public final class SignedTicketCodec {
             BusinessErrorCode.ACTIVITY_NOT_STARTED, BusinessErrorCode.ACTIVITY_ENDED,
             BusinessErrorCode.SKU_NOT_IN_ACTIVITY, BusinessErrorCode.OUT_OF_STOCK,
             BusinessErrorCode.PURCHASE_LIMIT_EXCEEDED);
-    private static final String START_TIME_PREFIX = "活动尚未开始，开始时间：";
+    private static final String LEGACY_START_TIME_PREFIX = "活动尚未开始，开始时间：";
+    private static final String SPEC_START_TIME_PREFIX = "活动还没开始，";
+    private static final String SPEC_START_TIME_SUFFIX = " 准时开抢";
     private final byte[] secretBytes;
 
     public SignedTicketCodec(String hmacSecret) {
@@ -97,9 +99,14 @@ public final class SignedTicketCodec {
             if (code < 0) out.writeUTF(failCode.name());
             if (effectiveMessage.equals(failCode.defaultMessage())) {
                 out.writeByte(0);
-            } else if (failCode == BusinessErrorCode.ACTIVITY_NOT_STARTED && effectiveMessage.startsWith(START_TIME_PREFIX)) {
-                Instant start = Instant.parse(effectiveMessage.substring(START_TIME_PREFIX.length()));
+            } else if (failCode == BusinessErrorCode.ACTIVITY_NOT_STARTED && effectiveMessage.startsWith(LEGACY_START_TIME_PREFIX)) {
+                Instant start = Instant.parse(effectiveMessage.substring(LEGACY_START_TIME_PREFIX.length()));
                 out.writeByte(1);
+                out.writeLong(start.getEpochSecond());
+                out.writeInt(start.getNano());
+            } else if (failCode == BusinessErrorCode.ACTIVITY_NOT_STARTED && isSpecStartTimeMessage(effectiveMessage)) {
+                Instant start = parseSpecStartTime(effectiveMessage);
+                out.writeByte(3);
                 out.writeLong(start.getEpochSecond());
                 out.writeInt(start.getNano());
             } else {
@@ -111,7 +118,9 @@ public final class SignedTicketCodec {
         }
         byte[] payload = buffer.toByteArray();
         if (payload.length > 172 && FAILURE_CODES.contains(failCode)
-                && (effectiveMessage.equals(failCode.defaultMessage()) || effectiveMessage.startsWith(START_TIME_PREFIX))) {
+                && (effectiveMessage.equals(failCode.defaultMessage())
+                        || effectiveMessage.startsWith(LEGACY_START_TIME_PREFIX)
+                        || isSpecStartTimeMessage(effectiveMessage))) {
             payload = encodeOwnerBound(userId, campaignId, skuId, failCode, effectiveMessage, createdAt);
         }
         String encodedPayload = B64_ENC.encodeToString(payload);
@@ -176,13 +185,18 @@ public final class SignedTicketCodec {
     // Binding to an authenticated owner digest leaves 128 bytes for all 64 Java UTF-16 SKU code units.
     private byte[] encodeOwnerBound(String user, long campaign, String sku, BusinessErrorCode code,
                                     String message, Instant created) {
-        boolean hasStart = message.startsWith(START_TIME_PREFIX);
+        boolean hasLegacyStart = message.startsWith(LEGACY_START_TIME_PREFIX);
+        boolean hasSpecStart = !hasLegacyStart && isSpecStartTimeMessage(message);
+        boolean hasStart = hasLegacyStart || hasSpecStart;
+        int flagBits = (hasLegacyStart ? 0x80 : 0) | (hasSpecStart ? 0x40 : 0);
         ByteBuffer bytes = ByteBuffer.allocate(34 + (hasStart ? 10 : 0) + 2 * sku.length());
         bytes.put((byte) 1).put(ownerDigest(user)).putLong(campaign).putLong(created.toEpochMilli());
         bytes.putInt(ThreadLocalRandom.current().nextInt());
-        bytes.put((byte) (FAILURE_CODES.indexOf(code) | (hasStart ? 0x80 : 0)));
+        bytes.put((byte) (FAILURE_CODES.indexOf(code) | flagBits));
         if (hasStart) {
-            Instant start = Instant.parse(message.substring(START_TIME_PREFIX.length()));
+            Instant start = hasLegacyStart
+                    ? Instant.parse(message.substring(LEGACY_START_TIME_PREFIX.length()))
+                    : parseSpecStartTime(message);
             long seconds = start.getEpochSecond();
             bytes.putShort((short) (seconds >> 32)).putInt((int) seconds).putInt(start.getNano());
         }
@@ -201,17 +215,31 @@ public final class SignedTicketCodec {
         Instant created = Instant.ofEpochMilli(bytes.getLong());
         bytes.getInt(); // Per-request nonce.
         int flags = Byte.toUnsignedInt(bytes.get());
-        int index = flags & 0x7f;
+        int index = flags & 0x3f;
         if (index >= FAILURE_CODES.size()) throw new IOException("Unknown failure code");
         BusinessErrorCode code = FAILURE_CODES.get(index);
         String message = code.defaultMessage();
-        if ((flags & 0x80) != 0) {
+        if ((flags & 0xc0) != 0) {
             if (bytes.remaining() < 12) throw new IOException("Missing start time or SKU");
             long seconds = ((long) bytes.getShort() << 32) | Integer.toUnsignedLong(bytes.getInt());
-            message = START_TIME_PREFIX + Instant.ofEpochSecond(seconds, bytes.getInt());
+            Instant start = Instant.ofEpochSecond(seconds, bytes.getInt());
+            message = (flags & 0x40) != 0
+                    ? SPEC_START_TIME_PREFIX + start + SPEC_START_TIME_SUFFIX
+                    : LEGACY_START_TIME_PREFIX + start;
         }
         if (bytes.remaining() % 2 != 0 || bytes.remaining() > 128) throw new IOException("Invalid SKU length");
         return PurchaseTicketView.failed(ticket, user, campaign, bytes.asCharBuffer().toString(), code, message, created, created);
+    }
+
+    private static boolean isSpecStartTimeMessage(String message) {
+        return message.startsWith(SPEC_START_TIME_PREFIX) && message.endsWith(SPEC_START_TIME_SUFFIX)
+                && message.length() > SPEC_START_TIME_PREFIX.length() + SPEC_START_TIME_SUFFIX.length();
+    }
+
+    private static Instant parseSpecStartTime(String message) {
+        return Instant.parse(message.substring(
+                SPEC_START_TIME_PREFIX.length(),
+                message.length() - SPEC_START_TIME_SUFFIX.length()));
     }
 
     private byte[] ownerDigest(String user) {
@@ -230,8 +258,9 @@ public final class SignedTicketCodec {
             BusinessErrorCode code = index == 0 ? BusinessErrorCode.valueOf(in.readUTF()) : FAILURE_CODES.get(index - 1);
             String message = switch (in.readUnsignedByte()) {
                 case 0 -> code.defaultMessage();
-                case 1 -> START_TIME_PREFIX + Instant.ofEpochSecond(in.readLong(), in.readInt());
+                case 1 -> LEGACY_START_TIME_PREFIX + Instant.ofEpochSecond(in.readLong(), in.readInt());
                 case 2 -> in.readUTF();
+                case 3 -> SPEC_START_TIME_PREFIX + Instant.ofEpochSecond(in.readLong(), in.readInt()) + SPEC_START_TIME_SUFFIX;
                 default -> throw new IOException("Unknown failure arguments");
             };
             if (in.read() != -1) throw new IOException("Unexpected failure arguments");

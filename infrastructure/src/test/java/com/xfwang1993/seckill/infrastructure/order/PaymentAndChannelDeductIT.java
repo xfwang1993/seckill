@@ -1,7 +1,9 @@
 package com.xfwang1993.seckill.infrastructure.order;
 
+import com.xfwang1993.seckill.application.campaign.QueryCampaignInventoryUseCase;
 import com.xfwang1993.seckill.application.order.HandlePaymentNotificationUseCase;
 import com.xfwang1993.seckill.domain.order.CancelReason;
+import com.xfwang1993.seckill.domain.order.ChannelDeductStatus;
 import com.xfwang1993.seckill.domain.order.OrderStatus;
 import com.xfwang1993.seckill.domain.order.RefundStatus;
 import com.xfwang1993.seckill.domain.order.SeckillOrder;
@@ -10,6 +12,8 @@ import com.xfwang1993.seckill.domain.shared.DomainException;
 import com.xfwang1993.seckill.infrastructure.MiddlewareFixtureIT;
 import org.junit.jupiter.api.Test;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 public class PaymentAndChannelDeductIT extends MiddlewareFixtureIT {
@@ -83,5 +87,58 @@ public class PaymentAndChannelDeductIT extends MiddlewareFixtureIT {
         var missing = new HandlePaymentNotificationUseCase.Command("missing", 1,
                 HandlePaymentNotificationUseCase.EventType.FAILED, null, clock.instant());
         assertEquals(BusinessErrorCode.ORDER_NOT_FOUND, assertThrows(DomainException.class, () -> callback.execute(missing)).errorCode());
+    }
+
+    @Test
+    void ac27_tenStockThreeCancelModesThreeRebuysFiveNormalTwoOutagePaidDrivenByCompensator() {
+        long id = campaign(10);
+        // Wire real asynchronous channel-deduct consumer handler for AC-27 end-to-end flow (T112).
+        events.setChannelDeductHandler(deduct::executeForOrder);
+
+        List<SeckillOrder> created = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            created.add(place(id, "ac27-buyer-" + i));
+        }
+        assertEquals(0, inventory.getDeductCallCount());
+        assertEquals(new QueryCampaignInventoryUseCase.InventorySnapshotView(10, 0, 10, 0),
+                queryInventory.execute(id, SKU).summary());
+
+        // Cancel 2 orders (USER_CANCEL + PAYMENT_FAILED), pay 5 normal orders, pay 2 outage orders, let 1 time out.
+        cancel.cancelByUser(created.get(0).userId(), created.get(0).orderId());
+        callback.execute(new HandlePaymentNotificationUseCase.Command(
+                created.get(1).paymentId(), created.get(1).orderId(),
+                HandlePaymentNotificationUseCase.EventType.FAILED, null, clock.instant()));
+
+        for (int i = 3; i <= 7; i++) {
+            paid(created.get(i));
+        }
+        assertEquals(5, inventory.ledgerSnapshot().size());
+
+        inventory.setDeductUnavailable(true);
+        for (int i = 8; i <= 9; i++) {
+            paid(created.get(i));
+            assertEquals(ChannelDeductStatus.PENDING, orders.findById(created.get(i).orderId()).orElseThrow().channelDeductStatus());
+        }
+        assertEquals(5, inventory.ledgerSnapshot().size());
+
+        // Expire remaining unpaid order[2] via real VerifyTimeoutOrdersUseCase -> 3rd cancel mode (TIMEOUT).
+        clock.advance(Duration.ofMinutes(16));
+        assertEquals(1, timeout.execute().canceledTimeout());
+        assertEquals(new QueryCampaignInventoryUseCase.InventorySnapshotView(10, 7, 0, 3),
+                queryInventory.execute(id, SKU).summary());
+
+        // 3 new buyers re-buy all 3 restored units.
+        for (int r = 0; r < 3; r++) {
+            assertEquals(OrderStatus.PENDING_PAYMENT, place(id, "ac27-rebuy-" + r).status());
+        }
+        assertEquals(new QueryCampaignInventoryUseCase.InventorySnapshotView(10, 7, 3, 0),
+                queryInventory.execute(id, SKU).summary());
+
+        // Recover external inventory & drive real CompensateOrderAsyncUseCase to drain the 2 outage deductions.
+        inventory.setDeductUnavailable(false);
+        clock.advance(Duration.ofSeconds(15));
+        compensate.execute(true);
+        assertEquals(7, inventory.ledgerSnapshot().size());
+        assertEquals(7, campaigns.findSku(id, SKU).orElseThrow().externalDeductedStock());
     }
 }

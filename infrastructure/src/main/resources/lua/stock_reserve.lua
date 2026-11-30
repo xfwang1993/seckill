@@ -22,4 +22,10 @@ end
 
 local remaining = redis.call('DECR', stockKey)
 redis.call('HSET', resvKey, ticketId, userId .. ':' .. nowMs)
+local stockTtl = redis.call('TTL', stockKey)
+if stockTtl and stockTtl > 0 then
+    redis.call('EXPIRE', resvKey, stockTtl)
+else
+    redis.call('EXPIRE', resvKey, 86400)
+end
 return {1, remaining}

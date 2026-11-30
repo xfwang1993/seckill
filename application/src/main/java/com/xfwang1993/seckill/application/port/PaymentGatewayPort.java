@@ -17,7 +17,8 @@ public interface PaymentGatewayPort {
         PAID,
         FAILED,
         CLOSED,
-        NOT_FOUND
+        NOT_FOUND,
+        UNKNOWN
     }
 
     record PaymentStatusSnapshot(

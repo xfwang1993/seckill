@@ -1,6 +1,7 @@
 package com.xfwang1993.seckill.infrastructure.scheduler;
 
 import com.xfwang1993.seckill.application.order.VerifyTimeoutOrdersUseCase;
+import com.xfwang1993.seckill.infrastructure.observability.MdcBatchSupport;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,10 +25,12 @@ public class TimeoutOrderVerifyJob {
     @Scheduled(fixedDelay = 5_000L)
     @SchedulerLock(name = "seckill_timeout_verify", lockAtMostFor = "PT45S", lockAtLeastFor = "PT2S")
     public void run() {
-        VerifyTimeoutOrdersUseCase.ScanSummary summary = useCase.execute();
-        if (summary.scanned() > 0) {
-            log.info("event=timeout_verify_batch scanned={} promotedPaid={} canceledTimeout={} deferred={}",
-                    summary.scanned(), summary.promotedPaid(), summary.canceledTimeout(), summary.deferredOnError());
-        }
+        MdcBatchSupport.runInBatch("timeout-verify", () -> {
+            VerifyTimeoutOrdersUseCase.ScanSummary summary = useCase.execute();
+            if (summary.scanned() > 0) {
+                log.info("event=timeout_verify_batch scanned={} promotedPaid={} canceledTimeout={} deferred={}",
+                        summary.scanned(), summary.promotedPaid(), summary.canceledTimeout(), summary.deferredOnError());
+            }
+        });
     }
 }

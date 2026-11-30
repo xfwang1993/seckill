@@ -2,6 +2,7 @@ package com.xfwang1993.seckill.application.order;
 
 import com.xfwang1993.seckill.application.port.PaymentGatewayPort;
 import com.xfwang1993.seckill.application.port.PurchaseMetricsPort;
+import com.xfwang1993.seckill.application.port.TaskContextPropagator;
 import com.xfwang1993.seckill.domain.order.SeckillOrder;
 import com.xfwang1993.seckill.domain.order.SeckillOrderRepository;
 
@@ -28,6 +29,7 @@ public final class VerifyTimeoutOrdersUseCase {
     private final HandlePaymentNotificationUseCase paymentNotificationUseCase;
     private final CancelOrderUseCase cancelOrderUseCase;
     private final PurchaseMetricsPort metricsPort;
+    private final TaskContextPropagator contextPropagator;
     private final Clock clock;
 
     public VerifyTimeoutOrdersUseCase(
@@ -37,11 +39,24 @@ public final class VerifyTimeoutOrdersUseCase {
             CancelOrderUseCase cancelOrderUseCase,
             PurchaseMetricsPort metricsPort,
             Clock clock) {
+        this(orderRepository, paymentGatewayPort, paymentNotificationUseCase, cancelOrderUseCase,
+                metricsPort, TaskContextPropagator.NOOP, clock);
+    }
+
+    public VerifyTimeoutOrdersUseCase(
+            SeckillOrderRepository orderRepository,
+            PaymentGatewayPort paymentGatewayPort,
+            HandlePaymentNotificationUseCase paymentNotificationUseCase,
+            CancelOrderUseCase cancelOrderUseCase,
+            PurchaseMetricsPort metricsPort,
+            TaskContextPropagator contextPropagator,
+            Clock clock) {
         this.orderRepository = Objects.requireNonNull(orderRepository);
         this.paymentGatewayPort = Objects.requireNonNull(paymentGatewayPort);
         this.paymentNotificationUseCase = Objects.requireNonNull(paymentNotificationUseCase);
         this.cancelOrderUseCase = Objects.requireNonNull(cancelOrderUseCase);
         this.metricsPort = Objects.requireNonNull(metricsPort);
+        this.contextPropagator = contextPropagator == null ? TaskContextPropagator.NOOP : contextPropagator;
         this.clock = Objects.requireNonNull(clock);
     }
 
@@ -67,7 +82,9 @@ public final class VerifyTimeoutOrdersUseCase {
             while (true) {
                 List<SeckillOrder> page = orderRepository.findExpiredPendingOrders(cutoff, afterExpiry, afterOrderId, batchSize);
                 if (page.isEmpty()) break;
-                var checks = page.stream().map(order -> CompletableFuture.supplyAsync(() -> verify(order), workers)).toList();
+                var checks = page.stream()
+                        .map(order -> CompletableFuture.supplyAsync(contextPropagator.wrap(() -> verify(order)), workers))
+                        .toList();
                 for (var check : checks) {
                     switch (check.join()) {
                         case PAID -> promoted++;
@@ -114,7 +131,7 @@ public final class VerifyTimeoutOrdersUseCase {
             return switch (remote.status()) {
                 case PAID -> paymentNotificationUseCase.promoteFromRemotePaid(order, remote) ? Outcome.PAID : Outcome.UNCHANGED;
                 case UNPAID, CLOSED, FAILED -> order.isPayExpiredAt(clock.instant()) ? cancel(order) : Outcome.UNCHANGED;
-                case NOT_FOUND -> Outcome.DEFERRED;
+                case NOT_FOUND, UNKNOWN -> Outcome.DEFERRED;
             };
         } catch (RuntimeException ex) {
             // Each row is retried on a subsequent sweep if payment verification or its own DB transaction failed.

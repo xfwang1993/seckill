@@ -20,6 +20,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.test.annotation.DirtiesContext;
 import tools.jackson.databind.json.JsonMapper;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -54,7 +55,7 @@ import static org.awaitility.Awaitility.await;
         "seckill.ticket.hmac-secret=smoke-ticket-signing-secret-of-at-least-32-bytes",
         "seckill.payment-callback.hmac-secret=smoke-payment-signing-secret-of-at-least-32-bytes",
         "seckill.rocketmq.send-timeout-millis=3000", "spring.datasource.druid.initial-size=1",
-        "spring.datasource.druid.min-idle=1"
+        "spring.datasource.druid.min-idle=1", "management.server.port=0"
 })
 @ActiveProfiles({"integrations", "single-redis"})
 class IntegrationsSmokeTest {
@@ -131,10 +132,14 @@ class IntegrationsSmokeTest {
     @LocalServerPort
     int port;
 
+    @LocalManagementPort
+    int managementPort;
+
     @Test
     void productionAdaptersStartAndExposeHealthAndMetrics(@Autowired DruidDataSource pool, @Autowired JdbcTemplate jdbc,
                                                            @Autowired ThreadPoolTaskScheduler scheduler) throws Exception {
-        SeckillApplicationSmokeTest.assertHealthy(port);
+        assertThat(managementPort).isNotEqualTo(port);
+        SeckillApplicationSmokeTest.assertHealthy(managementPort);
         assertThat(pool.getMaxActive()).isEqualTo(48);
         assertThat(scheduler.getScheduledThreadPoolExecutor().getCorePoolSize()).isEqualTo(10);
         assertThat(jdbc.queryForObject("SELECT @@transaction_isolation", String.class)).isEqualTo("READ-COMMITTED");

@@ -19,6 +19,12 @@ import java.util.List;
 @Mapper
 public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
 
+    @Select("SELECT * FROM seckill_campaign WHERE idempotency_key = #{idempotencyKey} LIMIT 1")
+    SeckillPos.CampaignPo selectByIdempotencyKey(@Param("idempotencyKey") String idempotencyKey);
+
+    @Select("SELECT COUNT(1) FROM seckill_campaign WHERE campaign_id = #{campaignId}")
+    long existsCampaignById(@Param("campaignId") long campaignId);
+
     @Update("""
             UPDATE seckill_campaign
                SET name = #{name},
@@ -30,6 +36,9 @@ public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
                AND canceled = 0
                AND version = #{expectedVersion}
                AND start_time > #{lockCutoff}
+               AND #{startTime} >= #{lockCutoff}
+               AND (#{enforceDbClock} = 0 OR (start_time > UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE
+                    AND #{startTime} >= UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE))
             """)
     int updateGuarded(
             @Param("campaignId") long campaignId,
@@ -38,7 +47,8 @@ public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
             @Param("endTime") Instant endTime,
             @Param("updatedAt") Instant updatedAt,
             @Param("expectedVersion") long expectedVersion,
-            @Param("lockCutoff") Instant lockCutoff);
+            @Param("lockCutoff") Instant lockCutoff,
+            @Param("enforceDbClock") boolean enforceDbClock);
 
     @Update("""
             UPDATE seckill_campaign
@@ -50,12 +60,14 @@ public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
                AND canceled = 0
                AND version = #{expectedVersion}
                AND start_time > #{lockCutoff}
+               AND (#{enforceDbClock} = 0 OR start_time > UTC_TIMESTAMP(3) + INTERVAL 5 MINUTE)
             """)
     int cancelGuarded(
             @Param("campaignId") long campaignId,
             @Param("canceledAt") Instant canceledAt,
             @Param("expectedVersion") long expectedVersion,
-            @Param("lockCutoff") Instant lockCutoff);
+            @Param("lockCutoff") Instant lockCutoff,
+            @Param("enforceDbClock") boolean enforceDbClock);
 
     @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time > #{now} ORDER BY start_time ASC, campaign_id ASC")
     List<SeckillPos.CampaignPo> selectVisibleForCend(@Param("now") Instant now);
@@ -63,8 +75,17 @@ public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
     @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time > #{now} AND start_time <= #{startCutoff}")
     List<SeckillPos.CampaignPo> selectPrewarmCandidates(@Param("now") Instant now, @Param("startCutoff") Instant startCutoff);
 
-    @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time <= #{endedBefore}")
+    @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time <= #{endedBefore} ORDER BY campaign_id ASC")
     List<SeckillPos.CampaignPo> selectEndedBefore(@Param("endedBefore") Instant endedBefore);
+
+    @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time <= #{endedBefore} AND campaign_id > #{afterCampaignId} ORDER BY campaign_id ASC LIMIT #{limit}")
+    List<SeckillPos.CampaignPo> selectEndedBeforePaged(
+            @Param("endedBefore") Instant endedBefore,
+            @Param("afterCampaignId") long afterCampaignId,
+            @Param("limit") int limit);
+
+    @Select("SELECT * FROM seckill_campaign WHERE canceled = 0 AND end_time >= #{endedAfter} ORDER BY campaign_id ASC")
+    List<SeckillPos.CampaignPo> selectActiveOrEndedSince(@Param("endedAfter") Instant endedAfter);
 
     @Insert("""
             INSERT INTO seckill_campaign_sku
@@ -128,4 +149,12 @@ public interface CampaignMapper extends BaseMapper<SeckillPos.CampaignPo> {
                AND external_deducted_stock < total_stock
             """)
     int incrementExternalDeductedStock(@Param("campaignId") long campaignId, @Param("skuId") String skuId);
+
+    @Update("""
+            UPDATE seckill_campaign_sku
+               SET version = version + 1
+             WHERE campaign_id = #{campaignId}
+               AND sku_id = #{skuId}
+            """)
+    int lockSkuRow(@Param("campaignId") long campaignId, @Param("skuId") String skuId);
 }

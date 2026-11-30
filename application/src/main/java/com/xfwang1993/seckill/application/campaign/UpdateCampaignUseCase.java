@@ -16,9 +16,10 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Use case for ops full-replacement campaign update prior to the T-5m lock window (US15, FR-16, BR-3, AC-28).
+ * Use case for ops full-replacement campaign update prior to the T-5m lock window (US15, FR-16, BR-3, AC-28, T110).
  * Serialized with {@link CancelCampaignUseCase} and T-5m pre-warm via campaign-level distributed lock
- * and guarded in MySQL by optimistic version and {@code start_time > NOW + 5m}.
+ * and guarded at DB write time by optimistic version, original {@code start_time > NOW + 5m},
+ * and new {@code startTime >= NOW + 5m}.
  */
 public final class UpdateCampaignUseCase {
 
@@ -61,30 +62,47 @@ public final class UpdateCampaignUseCase {
             throw DomainException.invalidParameter("campaignId", "活动 ID 必须为正整数");
         }
         return distributedLockPort.executeWithCampaignLock(command.campaignId(), LOCK_WAIT, LOCK_LEASE, () -> {
-            Instant now = clock.instant();
+            Instant preCheckNow = clock.instant();
             Campaign existing = campaignRepository.findById(command.campaignId())
                     .orElseThrow(() -> new DomainException(BusinessErrorCode.ACTIVITY_NOT_FOUND));
 
-            Campaign updated = existing.replaceAll(
+            Campaign preValidated = existing.replaceAll(
                     command.name(),
                     command.startTime(),
                     command.endTime(),
                     command.skus(),
-                    now
+                    preCheckNow
             );
 
-            CreateCampaignUseCase.verifyAllSkusExist(inventorySystemPort, updated.skus());
+            CreateCampaignUseCase.verifyAllSkusExist(inventorySystemPort, preValidated.skus());
 
-            Instant commitNow = clock.instant();
-            Instant lockCutoff = commitNow.plus(Campaign.LOCK_LEAD_TIME);
-            boolean replaced = transactionTemplate.executeInTransaction(() ->
-                    campaignRepository.replaceAllGuarded(updated, existing.version(), lockCutoff));
-            if (!replaced) {
-                throw DomainException.invalidState("活动已进入开始前 5 分钟锁定期或已被并发修改", existing.statusAt(commitNow).name());
-            }
+            // T110: Re-evaluate both original T-5m lock window and new startTime lead time INSIDE the DB transaction
+            // after external SKU RPC & connection acquisition.
+            Campaign committed = transactionTemplate.executeInTransaction(() -> {
+                Instant commitNow = clock.instant();
+                if (existing.isLockedAt(commitNow)) {
+                    throw DomainException.invalidState("活动已进入开始前 5 分钟锁定期或不可修改", existing.statusAt(commitNow).name());
+                }
+                Instant lockCutoff = commitNow.plus(Campaign.LOCK_LEAD_TIME);
+                if (command.startTime().isBefore(lockCutoff)) {
+                    throw DomainException.invalidParameter("startTime", "活动开始时间须不早于当前服务端时间 + 5 分钟");
+                }
+                Campaign updatedAtCommit = existing.replaceAll(
+                        command.name(),
+                        command.startTime(),
+                        command.endTime(),
+                        command.skus(),
+                        commitNow
+                );
+                boolean replaced = campaignRepository.replaceAllGuarded(updatedAtCommit, existing.version(), lockCutoff);
+                if (!replaced) {
+                    throw DomainException.invalidState("活动已进入开始前 5 分钟锁定期或已被并发修改", existing.statusAt(commitNow).name());
+                }
+                return updatedAtCommit;
+            });
             // Defensively clear any local Caffeine entry (pre-T-5m reads already bypass Caffeine per FR-3.5/F4).
             campaignCachePort.evictCampaignMetadata(command.campaignId());
-            return updated;
+            return committed;
         });
     }
 }

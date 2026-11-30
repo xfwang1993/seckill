@@ -1,5 +1,6 @@
 package com.xfwang1993.seckill;
 
+import com.xfwang1993.seckill.api.common.IngressOverloadFilter;
 import com.xfwang1993.seckill.application.port.PurchaseMetricsPort;
 import com.xfwang1993.seckill.infrastructure.rpc.GrpcAuthAdapter;
 import com.xfwang1993.seckill.infrastructure.rpc.GrpcInventoryAdapter;
@@ -8,6 +9,7 @@ import com.xfwang1993.seckill.integrations.NacosEndpointResolver;
 import io.github.resilience4j.bulkhead.Bulkhead;
 import io.github.resilience4j.bulkhead.BulkheadConfig;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
@@ -35,13 +37,46 @@ import java.util.concurrent.TimeUnit;
 @Profile("integrations")
 @EnableConfigurationProperties(GrpcChannelConfiguration.Settings.class)
 class GrpcChannelConfiguration {
-    @ConfigurationProperties("seckill.grpc")
-    record Settings(Endpoint auth, Endpoint inventory, Endpoint payment, boolean tls) {}
 
-    record Endpoint(String target, int channels, int bulkheadMaxConcurrent, long deadlineMillis,
+    static final long DEFAULT_KEEPALIVE_SECONDS = 30L;
+    static final long DEFAULT_KEEPALIVE_TIMEOUT_SECONDS = 10L;
+
+    @ConfigurationProperties("seckill.grpc")
+    record Settings(Endpoint auth, Endpoint inventory, Endpoint payment, boolean tls, Long keepAliveSeconds) {
+        long effectiveKeepAliveSeconds() {
+            return keepAliveSeconds != null && keepAliveSeconds > 0 ? keepAliveSeconds : DEFAULT_KEEPALIVE_SECONDS;
+        }
+    }
+
+    record CircuitBreakerProps(
+            Float failureRateThreshold,
+            Integer slidingWindowSize,
+            Integer minimumNumberOfCalls,
+            Long waitOpenSeconds,
+            Integer halfOpenCalls) {
+        CircuitBreakerConfig toConfig(float defFailureRate, int defWindow, int defMinCalls, long defWaitOpenSec, int defHalfOpen) {
+            return CircuitBreakerConfig.custom()
+                    .failureRateThreshold(failureRateThreshold != null && failureRateThreshold > 0 ? failureRateThreshold : defFailureRate)
+                    .slidingWindowSize(slidingWindowSize != null && slidingWindowSize > 0 ? slidingWindowSize : defWindow)
+                    .minimumNumberOfCalls(minimumNumberOfCalls != null && minimumNumberOfCalls > 0 ? minimumNumberOfCalls : defMinCalls)
+                    .waitDurationInOpenState(Duration.ofSeconds(waitOpenSeconds != null && waitOpenSeconds > 0 ? waitOpenSeconds : defWaitOpenSec))
+                    .permittedNumberOfCallsInHalfOpenState(halfOpenCalls != null && halfOpenCalls > 0 ? halfOpenCalls : defHalfOpen)
+                    .automaticTransitionFromOpenToHalfOpenEnabled(true)
+                    .build();
+        }
+    }
+
+    record Endpoint(String target, int channels, int bulkheadMaxConcurrent, Integer reconcileBulkheadMaxConcurrent,
+                    long deadlineMillis,
                     long skuQueryDeadlineMillis, long deductDeadlineMillis, long ledgerDeadlineMillis,
                     long createDeadlineMillis, long queryDeadlineMillis, long refundDeadlineMillis,
-                    long reconcileDeadlineMillis) {}
+                    long reconcileDeadlineMillis,
+                    CircuitBreakerProps circuitBreaker) {
+        int effectiveReconcileBulkhead() {
+            return reconcileBulkheadMaxConcurrent != null && reconcileBulkheadMaxConcurrent > 0
+                    ? reconcileBulkheadMaxConcurrent : 4;
+        }
+    }
 
     private final Settings settings;
     private final ObjectProvider<NacosEndpointResolver> resolver;
@@ -53,37 +88,74 @@ class GrpcChannelConfiguration {
     }
 
     @Bean
-    GrpcAuthAdapter auth(PurchaseMetricsPort metrics) {
+    GrpcAuthAdapter auth(PurchaseMetricsPort metrics, ObjectProvider<IngressOverloadFilter> ingressOverloadFilter) {
         Endpoint endpoint = settings.auth();
+        // T116: Auth CB 50% failure rate, 5s open, 5 half-open probes + overload retry suppression.
+        CircuitBreaker cb = buildCircuitBreaker("verifyCookie", endpoint.circuitBreaker(), 50f, 20, 10, 5L, 5);
+        IngressOverloadFilter filter = ingressOverloadFilter.getIfAvailable();
         return new GrpcAuthAdapter(channels(endpoint), endpoint.deadlineMillis(),
-                CircuitBreaker.ofDefaults("verifyCookie"), bulkhead("auth", endpoint), metrics);
+                cb, bulkhead("auth", endpoint.bulkheadMaxConcurrent()), metrics,
+                filter == null ? () -> false : filter::isOverloaded);
     }
 
     @Bean
     GrpcInventoryAdapter inventory(PurchaseMetricsPort metrics) {
         Endpoint endpoint = settings.inventory();
+        CircuitBreaker skuCb = buildCircuitBreaker("skuQuery", endpoint.circuitBreaker(), 50f, 20, 10, 10L, 5);
+        CircuitBreaker deductCb = buildCircuitBreaker("deductInventory", endpoint.circuitBreaker(), 50f, 20, 10, 10L, 5);
+        CircuitBreaker reconcileCb = buildCircuitBreaker("inventoryReconcile", endpoint.circuitBreaker(), 50f, 10, 5, 10L, 3);
         return new GrpcInventoryAdapter(channels(endpoint), endpoint.skuQueryDeadlineMillis(),
                 endpoint.deductDeadlineMillis(), endpoint.ledgerDeadlineMillis(),
-                CircuitBreaker.ofDefaults("skuQuery"), CircuitBreaker.ofDefaults("deductInventory"),
-                bulkhead("inventory", endpoint), metrics);
+                skuCb, deductCb, reconcileCb,
+                bulkhead("inventory", endpoint.bulkheadMaxConcurrent()),
+                bulkhead("inventoryReconcile", endpoint.effectiveReconcileBulkhead()),
+                metrics);
     }
 
     @Bean
     GrpcPaymentAdapter payment(PurchaseMetricsPort metrics) {
         Endpoint endpoint = settings.payment();
+        CircuitBreaker createCb = buildCircuitBreaker("createPayment", endpoint.circuitBreaker(), 50f, 20, 10, 10L, 5);
+        CircuitBreaker queryCb = buildCircuitBreaker("queryPayment", endpoint.circuitBreaker(), 50f, 20, 10, 10L, 5);
+        CircuitBreaker refundCb = buildCircuitBreaker("refund", endpoint.circuitBreaker(), 50f, 20, 10, 10L, 5);
+        CircuitBreaker reconcileCb = buildCircuitBreaker("paymentReconcile", endpoint.circuitBreaker(), 50f, 10, 5, 10L, 3);
         return new GrpcPaymentAdapter(channels(endpoint), endpoint.createDeadlineMillis(), endpoint.queryDeadlineMillis(),
-                endpoint.refundDeadlineMillis(), endpoint.reconcileDeadlineMillis(), CircuitBreaker.ofDefaults("createPayment"),
-                CircuitBreaker.ofDefaults("queryPayment"), CircuitBreaker.ofDefaults("refund"), bulkhead("payment", endpoint), metrics);
+                endpoint.refundDeadlineMillis(), endpoint.reconcileDeadlineMillis(),
+                createCb, queryCb, refundCb, reconcileCb,
+                bulkhead("payment", endpoint.bulkheadMaxConcurrent()),
+                bulkhead("paymentReconcile", endpoint.effectiveReconcileBulkhead()),
+                metrics);
+    }
+
+    static CircuitBreaker buildCircuitBreaker(
+            String name, CircuitBreakerProps props,
+            float defFailureRate, int defWindow, int defMinCalls, long defWaitOpenSec, int defHalfOpen) {
+        CircuitBreakerConfig cfg = props != null
+                ? props.toConfig(defFailureRate, defWindow, defMinCalls, defWaitOpenSec, defHalfOpen)
+                : CircuitBreakerConfig.custom()
+                        .failureRateThreshold(defFailureRate)
+                        .slidingWindowSize(defWindow)
+                        .minimumNumberOfCalls(defMinCalls)
+                        .waitDurationInOpenState(Duration.ofSeconds(defWaitOpenSec))
+                        .permittedNumberOfCallsInHalfOpenState(defHalfOpen)
+                        .automaticTransitionFromOpenToHalfOpenEnabled(true)
+                        .build();
+        return CircuitBreaker.of(name, cfg);
     }
 
     private List<ManagedChannel> channels(Endpoint endpoint) {
         if (endpoint.channels() <= 0) {
             throw new IllegalArgumentException("gRPC channel count must be positive");
         }
+        long keepAliveSec = settings.effectiveKeepAliveSeconds();
         List<ManagedChannel> pool = new ArrayList<>(endpoint.channels());
         for (int i = 0; i < endpoint.channels(); i++) {
             ManagedChannelBuilder<?> builder = ManagedChannelBuilder.forTarget(endpoint.target())
-                    .disableRetry().intercept(new TraceInterceptor());
+                    .disableRetry()
+                    .keepAliveTime(keepAliveSec, TimeUnit.SECONDS)
+                    .keepAliveTimeout(DEFAULT_KEEPALIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                    .keepAliveWithoutCalls(true)
+                    .intercept(new TraceInterceptor());
             if (endpoint.target().startsWith("nacos:///")) {
                 builder.nameResolverFactory(resolver.getObject()).defaultLoadBalancingPolicy("round_robin");
             }
@@ -97,9 +169,9 @@ class GrpcChannelConfiguration {
         return pool;
     }
 
-    private static Bulkhead bulkhead(String name, Endpoint endpoint) {
+    private static Bulkhead bulkhead(String name, int maxConcurrent) {
         return Bulkhead.of(name, BulkheadConfig.custom().maxWaitDuration(Duration.ZERO)
-                .maxConcurrentCalls(endpoint.bulkheadMaxConcurrent()).build());
+                .maxConcurrentCalls(Math.max(1, maxConcurrent)).build());
     }
 
     @PreDestroy

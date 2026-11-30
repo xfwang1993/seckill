@@ -8,6 +8,7 @@ import com.xfwang1993.seckill.domain.audit.AuditEventRepository;
 import com.xfwang1993.seckill.domain.audit.AuditEventType;
 import org.apache.rocketmq.client.apis.ClientServiceProvider;
 import org.apache.rocketmq.client.apis.consumer.ConsumeResult;
+import org.apache.rocketmq.client.apis.consumer.SimpleConsumer;
 import org.apache.rocketmq.client.apis.message.Message;
 import org.apache.rocketmq.client.apis.message.MessageView;
 import org.apache.rocketmq.client.apis.producer.Producer;
@@ -24,11 +25,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
@@ -157,6 +160,53 @@ class RocketMqWireIT {
         verify(audits).saveBatchIgnore(List.of(audit));
         doThrow(new IllegalStateException("database unavailable")).when(audits).saveBatchIgnore(List.of(audit));
         assertThat(consumer.consume(view(sent.getValue()))).isEqualTo(ConsumeResult.FAILURE);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void t119_simpleConsumerBatchesUpTo500AndAcksStrictlyAfterDbCommit() throws Exception {
+        AuditEventRepository batchAudits = mock();
+        SimpleConsumer simpleConsumer = mock();
+        var consumer = new AuditEventBatchConsumer(batchAudits);
+
+        List<MessageView> total500 = new ArrayList<>(500);
+        for (int i = 1; i <= 500; i++) {
+            String legacyBody = (1000 + i) + "|9|" + b64("sku-1") + "|" + i + "|" + b64("u-" + i)
+                    + "|STOCK_DEDUCT|-1|" + b64("t-" + i) + "|" + b64("ORDER_CREATED")
+                    + "|" + b64("MQ") + "|123";
+            total500.add(view(legacyBody, Map.of("schemaVersion", "1")));
+        }
+
+        AtomicInteger cursor = new AtomicInteger(0);
+        when(simpleConsumer.receive(org.mockito.ArgumentMatchers.anyInt(), any(Duration.class))).thenAnswer(inv -> {
+            int max = inv.getArgument(0);
+            int start = cursor.getAndAdd(max);
+            if (start >= total500.size()) {
+                return List.of();
+            }
+            return total500.subList(start, Math.min(total500.size(), start + max));
+        });
+
+        int acked = consumer.pollAndPersistBatch(simpleConsumer, 500, Duration.ofSeconds(5));
+        assertThat(acked).isEqualTo(500);
+
+        ArgumentCaptor<List<AuditEvent>> persistedBatch = ArgumentCaptor.forClass(List.class);
+        verify(batchAudits, times(1)).saveBatchIgnore(persistedBatch.capture());
+        assertThat(persistedBatch.getValue()).hasSize(500);
+        verify(simpleConsumer, times(500)).ack(any(MessageView.class));
+
+        // Failure case: DB failure must leave all pulled messages unacknowledged for redelivery.
+        AuditEventRepository failingAudits = mock();
+        SimpleConsumer failSimpleConsumer = mock();
+        when(failSimpleConsumer.receive(org.mockito.ArgumentMatchers.anyInt(), any(Duration.class)))
+                .thenReturn(total500.subList(0, 10))
+                .thenReturn(List.of());
+        doThrow(new IllegalStateException("db down")).when(failingAudits).saveBatchIgnore(any());
+
+        var failConsumer = new AuditEventBatchConsumer(failingAudits);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> failConsumer.pollAndPersistBatch(failSimpleConsumer, 500, Duration.ofSeconds(5)));
+        verify(failSimpleConsumer, times(0)).ack(any(MessageView.class));
     }
 
     private static String b64(String text) {

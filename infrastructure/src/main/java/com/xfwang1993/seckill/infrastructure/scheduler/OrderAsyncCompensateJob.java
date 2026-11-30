@@ -1,6 +1,7 @@
 package com.xfwang1993.seckill.infrastructure.scheduler;
 
 import com.xfwang1993.seckill.application.reconciliation.CompensateOrderAsyncUseCase;
+import com.xfwang1993.seckill.infrastructure.observability.MdcBatchSupport;
 import net.javacrumbs.shedlock.spring.annotation.SchedulerLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,10 +26,12 @@ public class OrderAsyncCompensateJob {
     @Scheduled(fixedDelay = 15_000L)
     @SchedulerLock(name = "seckill_order_async_compensate", lockAtMostFor = "PT45S", lockAtLeastFor = "PT3S")
     public void run() {
-        CompensateOrderAsyncUseCase.CompensationSummary summary = useCase.execute(true);
-        if (summary.paymentCompensated() + summary.channelDeductCompensated() + summary.redisSyncCompensated() > 0) {
-            log.info("event=order_async_compensate payment={} channelDeduct={} redisSync={}",
-                    summary.paymentCompensated(), summary.channelDeductCompensated(), summary.redisSyncCompensated());
-        }
+        MdcBatchSupport.runInBatch("order-compensate", () -> {
+            CompensateOrderAsyncUseCase.CompensationSummary summary = useCase.execute(true);
+            if (summary.paymentCompensated() + summary.channelDeductCompensated() + summary.redisSyncCompensated() > 0) {
+                log.info("event=order_async_compensate payment={} channelDeduct={} redisSync={}",
+                        summary.paymentCompensated(), summary.channelDeductCompensated(), summary.redisSyncCompensated());
+            }
+        });
     }
 }

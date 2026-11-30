@@ -20,8 +20,12 @@ import static com.xfwang1993.seckill.infrastructure.standalone.StandaloneTransac
  */
 public final class StandaloneCampaignRepository implements CampaignRepository {
 
+    private record IdempotencyEntry(long campaignId, String requestHash) {
+    }
+
     private final Map<Long, Campaign> campaigns = new ConcurrentHashMap<>();
     private final Map<Long, Map<String, CampaignSku>> skuTables = new ConcurrentHashMap<>();
+    private final Map<String, IdempotencyEntry> idempotencyIndex = new ConcurrentHashMap<>();
 
     @Override
     public void saveNew(Campaign campaign) {
@@ -36,13 +40,36 @@ public final class StandaloneCampaignRepository implements CampaignRepository {
     }
 
     @Override
+    public Optional<IdempotentCampaign> findByIdempotencyKey(String idempotencyKey) {
+        return locked(() -> {
+            IdempotencyEntry entry = idempotencyIndex.get(idempotencyKey);
+            if (entry == null) {
+                return Optional.empty();
+            }
+            return findById(entry.campaignId()).map(c -> new IdempotentCampaign(c, entry.requestHash()));
+        });
+    }
+
+    @Override
+    public IdempotentSaveResult saveNewIdempotent(Campaign campaign, String idempotencyKey, String requestHash) {
+        return locked(() -> {
+            if (idempotencyIndex.containsKey(idempotencyKey)) {
+                return IdempotentSaveResult.DUPLICATE_KEY;
+            }
+            StandaloneTransactionAdapter.put(idempotencyIndex, idempotencyKey, new IdempotencyEntry(campaign.campaignId(), requestHash));
+            saveNew(campaign);
+            return IdempotentSaveResult.SAVED;
+        });
+    }
+
+    @Override
     public boolean replaceAllGuarded(Campaign updated, long expectedVersion, Instant lockCutoff) {
         return locked(() -> {
             Campaign current = campaigns.get(updated.campaignId());
             if (current == null || current.canceled() || current.version() != expectedVersion) {
                 return false;
             }
-            if (!current.startTime().isAfter(lockCutoff)) {
+            if (!current.startTime().isAfter(lockCutoff) || updated.startTime().isBefore(lockCutoff)) {
                 return false;
             }
             StandaloneTransactionAdapter.put(campaigns, updated.campaignId(), updated);
@@ -99,6 +126,11 @@ public final class StandaloneCampaignRepository implements CampaignRepository {
     }
 
     @Override
+    public boolean existsById(long campaignId) {
+        return locked(() -> campaigns.containsKey(campaignId));
+    }
+
+    @Override
     public List<Campaign> findVisibleForCend(Instant serverNow) {
         return locked(() -> {
             List<Campaign> result = new ArrayList<>();
@@ -110,12 +142,27 @@ public final class StandaloneCampaignRepository implements CampaignRepository {
     }
 
     @Override
+    public List<CampaignSummary> findVisibleSummariesForCend(Instant serverNow) {
+        return locked(() -> {
+            List<CampaignSummary> result = new ArrayList<>();
+            for (Campaign base : campaigns.values()) {
+                CampaignSummary summary = new CampaignSummary(
+                        base.campaignId(), base.name(), base.startTime(), base.endTime(), base.canceled());
+                if (summary.isVisibleInCendListAt(serverNow)) {
+                    result.add(summary);
+                }
+            }
+            return result;
+        });
+    }
+
+    @Override
     public List<Campaign> findPrewarmCandidates(Instant serverNow, Instant startTimeCutoff) {
         return locked(() -> {
             List<Campaign> result = new ArrayList<>();
             for (Long id : campaigns.keySet()) {
                 findById(id)
-                        .filter(c -> !c.canceled() && !c.endTime().isBefore(serverNow) && !c.startTime().isAfter(startTimeCutoff))
+                        .filter(c -> !c.canceled() && c.endTime().isAfter(serverNow) && !c.startTime().isAfter(startTimeCutoff))
                         .ifPresent(result::add);
             }
             return result;
@@ -224,6 +271,13 @@ public final class StandaloneCampaignRepository implements CampaignRepository {
             }
             StandaloneTransactionAdapter.put(map, skuId, sku.withExternalDeductedOne());
             return true;
+        });
+    }
+
+    @Override
+    public void lockSkuRow(long campaignId, String skuId) {
+        locked(() -> {
+            // Standalone transactions are globally serialized under StandaloneTransactionAdapter.locked().
         });
     }
 
