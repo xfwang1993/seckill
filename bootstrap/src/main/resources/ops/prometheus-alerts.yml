@@ -1,0 +1,83 @@
+groups:
+  - name: seckill
+    interval: 15s
+    rules:
+      # Micrometer creates an event series at its first increment. The first scrape can already be 1.
+      - record: seckill:reconciliation_diff:events_1m
+        expr: |
+          (increase(seckill_reconciliation_diff_total[1m]) > 0)
+          or ((seckill_reconciliation_diff_total > 0) unless seckill_reconciliation_diff_total offset 1m)
+      - alert: SeckillInventoryInvariantViolation
+        expr: |
+          sum by (job, type) (
+            (increase(seckill_invariant_violation_total[1m]) > 0)
+            or ((seckill_invariant_violation_total > 0) unless seckill_invariant_violation_total offset 1m)
+          ) > 0
+        labels:
+          severity: P0
+        annotations:
+          summary: '库存不变式违反 {{ $labels.type }}'
+      - alert: SeckillReconciliationDifference
+        expr: |
+          sum by (job, domain, diff_type, severity) (
+            seckill:reconciliation_diff:events_1m{severity="P0"}
+            or seckill:reconciliation_diff:events_1m{severity="P1",diff_type!~"P5_REFUND_STUCK_OR_FAILED|I1_MISSING_EXTERNAL_DEDUCT"}
+          ) > 0
+        annotations:
+          summary: '对账差异 {{ $labels.domain }} / {{ $labels.diff_type }} ({{ $labels.severity }})'
+      - alert: SeckillSustainedOrderFailure
+        expr: sum by (job, diff_type) (seckill:reconciliation_diff:events_1m{diff_type=~"P5_REFUND_STUCK_OR_FAILED|I1_MISSING_EXTERNAL_DEDUCT",severity="P1"}) > 0
+        labels:
+          severity: P1
+        annotations:
+          summary: '检测到扣减持续失败、退款持续失败或退款已失败'
+      - alert: SeckillCallbackRejected
+        expr: |
+          sum by (job, reason) (
+            (increase(seckill_security_callback_rejected_total[1m]) > 0)
+            or ((seckill_security_callback_rejected_total > 0) unless seckill_security_callback_rejected_total offset 1m)
+          ) > 0
+        labels:
+          severity: P1
+        annotations:
+          summary: '支付回调被拒绝 {{ $labels.reason }}'
+      # T114: Exclude controlled 503 business rejections (SYSTEM_BUSY / PAYMENT_UNAVAILABLE / DEPENDENCY_UNAVAILABLE);
+      # alert strictly on true unexpected server errors (500 / 502 / 504).
+      - alert: SeckillHttpServerErrors
+        expr: |
+          sum by (job) (rate(http_server_requests_seconds_count{status=~"500|502|504",uri!~"/actuator.*"}[1m]))
+          / clamp_min(sum by (job) (rate(http_server_requests_seconds_count{uri!~"/actuator.*"}[1m])), 1e-6) > 0.0001
+        labels:
+          severity: P1
+        annotations:
+          summary: '生产 HTTP 500/502/504 系统错误率超过 0.01%'
+      - alert: SeckillLoadTestSystemErrors
+        expr: |
+          sum by (job) (
+            (increase(http_server_requests_seconds_count{status=~"500|502|504",uri!~"/actuator.*"}[1m]) > 0)
+            or ((http_server_requests_seconds_count{status=~"500|502|504",uri!~"/actuator.*"} > 0)
+                unless http_server_requests_seconds_count{status=~"500|502|504",uri!~"/actuator.*"} offset 1m)
+          ) > 0
+        labels:
+          severity: P0
+        annotations:
+          summary: '压测/运行期间检测到非受控系统错误 (HTTP 500/502/504 > 0)'
+      - alert: SeckillOverloadAtNominalTraffic
+        expr: (sum by (job) (rate(seckill_purchase_requests_total{result="rejected",reason="SYSTEM_BUSY"}[1m])) / clamp_min(sum by (job) (rate(seckill_purchase_requests_total[1m])), 1e-6) > 0.01) and on(job) (sum by (job) (rate(seckill_purchase_requests_total[1m])) <= 50000)
+        labels:
+          severity: P1
+        annotations:
+          summary: '抢购流量在 50k QPS 以内，过载拒绝率超过 1%'
+      - alert: SeckillGcPauseP99High
+        expr: histogram_quantile(0.99, sum by (job, le) (rate(jvm_gc_pause_seconds_bucket[1m]))) > 0.05
+        labels:
+          severity: P1
+        annotations:
+          summary: 'JVM GC 停顿 P99 超过 50ms'
+      - alert: SeckillAsyncBacklogSustained
+        expr: max by (job, queue) (seckill_backlog_tasks{queue=~"timeout_verify|payment_create|channel_deduct|refund|payment_notify"}) > 0
+        for: 2m
+        labels:
+          severity: P1
+        annotations:
+          summary: '异步任务队列 {{ $labels.queue }} 持续存在积压 (>2m)'

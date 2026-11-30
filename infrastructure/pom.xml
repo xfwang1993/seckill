@@ -23,16 +23,55 @@
             <artifactId>caffeine</artifactId>
         </dependency>
         <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers-junit-jupiter</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>
 
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>**/infrastructure/persistence/**</exclude>
+                        <exclude>**/infrastructure/mq/**</exclude>
+                        <exclude>**/infrastructure/rpc/**</exclude>
+                        <exclude>**/infrastructure/scheduler/**</exclude>
+                        <exclude>**/infrastructure/cache/Redis*.java</exclude>
+                    </excludes>
+                    <testExcludes>
+                        <testExclude>**/*IT.java</testExclude>
+                    </testExcludes>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
     <profiles>
         <profile>
             <id>integrations</id>
             <dependencies>
+                <dependency>
+                    <groupId>tools.jackson.core</groupId>
+                    <artifactId>jackson-databind</artifactId>
+                </dependency>
+                <!-- Non-BOM / explicit version pins required for Spring Boot 4.1.3 & JDK 21 integrations compatibility (T135) -->
                 <dependency>
                     <groupId>com.alibaba</groupId>
                     <artifactId>druid</artifactId>
@@ -83,6 +122,11 @@
                     <artifactId>protobuf-java</artifactId>
                 </dependency>
                 <dependency>
+                    <groupId>javax.annotation</groupId>
+                    <artifactId>javax.annotation-api</artifactId>
+                    <version>1.3.2</version>
+                </dependency>
+                <dependency>
                     <groupId>com.alibaba.nacos</groupId>
                     <artifactId>nacos-client</artifactId>
                     <version>3.3.0</version>
@@ -90,6 +134,11 @@
                 <dependency>
                     <groupId>io.github.resilience4j</groupId>
                     <artifactId>resilience4j-circuitbreaker</artifactId>
+                    <version>2.4.0</version>
+                </dependency>
+                <dependency>
+                    <groupId>io.github.resilience4j</groupId>
+                    <artifactId>resilience4j-bulkhead</artifactId>
                     <version>2.4.0</version>
                 </dependency>
                 <dependency>
@@ -103,11 +152,70 @@
                     <version>7.10.1</version>
                 </dependency>
                 <dependency>
+                    <groupId>net.javacrumbs.shedlock</groupId>
+                    <artifactId>shedlock-provider-redis-spring</artifactId>
+                    <version>7.10.1</version>
+                </dependency>
+                <dependency>
+                    <groupId>net.javacrumbs.shedlock</groupId>
+                    <artifactId>shedlock-provider-jdbc-template</artifactId>
+                    <version>7.10.1</version>
+                </dependency>
+                <dependency>
                     <groupId>org.testcontainers</groupId>
                     <artifactId>testcontainers-mysql</artifactId>
                     <scope>test</scope>
                 </dependency>
+                <dependency>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-starter-test</artifactId>
+                    <scope>test</scope>
+                </dependency>
             </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <goals><goal>integration-test</goal><goal>verify</goal></goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>io.github.ascopes</groupId>
+                        <artifactId>protobuf-maven-plugin</artifactId>
+                        <!-- Explicit plugin version pinned for reproducible offline/CI builds (T135) -->
+                        <version>5.1.12</version>
+                        <configuration>
+                            <protocVersion>${protobuf-java.version}</protocVersion>
+                            <binaryMavenPlugins>
+                                <binaryMavenPlugin>
+                                    <groupId>io.grpc</groupId>
+                                    <artifactId>protoc-gen-grpc-java</artifactId>
+                                    <version>${grpc-java.version}</version>
+                                </binaryMavenPlugin>
+                            </binaryMavenPlugins>
+                        </configuration>
+                        <executions>
+                            <execution>
+                                <goals>
+                                    <goal>generate</goal>
+                                </goals>
+                            </execution>
+                        </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-compiler-plugin</artifactId>
+                        <configuration>
+                            <excludes combine.self="override"/>
+                            <testExcludes combine.self="override"/>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
     </profiles>
 </project>

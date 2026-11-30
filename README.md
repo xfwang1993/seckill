@@ -35,9 +35,7 @@ bootstrap ──→ api ──────────────→ applicatio
 
 ## 中间件依赖
 
-默认构建可以在没有外部服务的环境中启动。使用 `mvn -Pintegrations clean verify` 验证包含中间件依赖的构建。`infrastructure` 的该 Maven profile 引入 MySQL、Druid、MyBatis-Plus、Flyway、Redis、Redisson、gRPC、Protobuf、Nacos、Resilience4j、RocketMQ 和 ShedLock。使用这些依赖运行服务时，需要按实际环境配置数据源和对应的客户端连接。
-
-Spring Boot BOM 管理 Spring Framework、Spring MVC、Spring Scheduler、Spring Data Redis、Jakarta Validation 及清单中版本一致的依赖。各中间件客户端的接入和配置随具体用例落地。
+默认构建使用进程内适配器，重启会清空活动、库存和订单。在有 Docker 的环境运行 `mvn -Pintegrations clean verify`，可执行 MySQL、Redis 和 RocketMQ 集成测试及 20 轮并发回归。连接外部中间件运行服务时，使用该构建产出的 JAR，设置连接参数并激活 Spring 的 `integrations` profile。完整配置和验收步骤见[启动与验证指南](specs/001-seckill/quickstart.md)。
 
 ## 开发规范
 

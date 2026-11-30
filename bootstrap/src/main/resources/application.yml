@@ -1,0 +1,75 @@
+server:
+  port: 8080
+  shutdown: graceful
+  tomcat:
+    threads:
+      max: 400
+    max-connections: 10000
+    accept-count: 1000
+    keep-alive-timeout: 60s
+    max-keep-alive-requests: 10000
+
+spring:
+  application:
+    name: seckill
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+  threads:
+    virtual:
+      enabled: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    distribution:
+      percentiles-histogram:
+        seckill.purchase.duration: true
+        jvm.gc.pause: true
+      slo:
+        seckill.purchase.duration: 10ms,25ms,50ms,100ms,200ms,500ms,1000ms
+        jvm.gc.pause: 5ms,10ms,25ms,50ms,100ms
+
+seckill:
+  mode: standalone
+  node-id: ${SECKILL_NODE_ID:1}
+  ticket:
+    hmac-secret: ${SECKILL_TICKET_HMAC_SECRET:seckill-dev-hmac-secret-change-in-production-256bit}
+  payment-callback:
+    hmac-secret: ${SECKILL_PAYMENT_CALLBACK_SECRET:seckill-dev-payment-callback-secret-change-in-prod}
+  ops:
+    auth-token: ${SECKILL_OPS_TOKEN:ops-local}
+  overload:
+    enabled: true
+    max-qps-per-node: 5200
+    burst-capacity: 1000
+    max-submit-concurrency: 600
+    max-total-concurrency: 1500
+  cache:
+    campaign-max-size: 500
+    campaign-locked-ttl-minutes: 30
+    sku-info-max-size: 10000
+    sku-info-ttl-minutes: 30
+    stock-indicator-max-size: 2000
+    stock-indicator-ttl-millis: 500
+  scheduler:
+    enabled: true
+    shedlock-provider: redis
+
+---
+spring:
+  config:
+    activate:
+      on-profile: "!integrations"
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.jdbc.autoconfigure.DataSourceAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration
+      - org.springframework.boot.data.redis.autoconfigure.DataRedisReactiveAutoConfiguration
+      - org.springframework.boot.flyway.autoconfigure.FlywayAutoConfiguration
